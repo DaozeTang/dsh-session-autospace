@@ -52,7 +52,9 @@
   <path d="m372 255 7 7 7-7" stroke="#4D6BFE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 
   <rect x="112" y="312" width="560" height="400" rx="18" fill="#FFFFFF" stroke="#E5E7EE" filter="url(#menuShadow)"/>
-  <text x="136" y="350" fill="#8A92A6" font-size="19">Workspaces</text>
+  <rect x="128" y="323" width="528" height="38" rx="8" fill="#FBFCFE" stroke="#DDE1EA"/>
+  <g fill="none" stroke="#8A92A6" stroke-width="1.8" stroke-linecap="round"><circle cx="149" cy="340" r="6"/><path d="m153.5 344.5 4 4"/></g>
+  <text x="171" y="349" fill="#8A92A6" font-size="19">Search workspaces</text>
 
   <g color="#6E7688"><use href="#i-folder" x="136" y="374" width="24" height="24"/></g>
   <text x="174" y="393" fill="#2A3040" font-size="23">Design system</text>
@@ -81,8 +83,8 @@
   <path d="m826 652 12 8-12 8" stroke="#4D6BFE" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 
   <text x="1110" y="188" fill="#171A21" font-size="44" font-weight="700" letter-spacing="-1">One extra entry.</text>
-  <text x="1110" y="234" fill="#646A77" font-size="24">Everything else is the workspace menu</text>
-  <text x="1110" y="266" fill="#646A77" font-size="24">you already know.</text>
+  <text x="1110" y="234" fill="#646A77" font-size="24">Start a scratch conversation or</text>
+  <text x="1110" y="266" fill="#646A77" font-size="24">choose an existing workspace.</text>
 
   <circle cx="1128" cy="326" r="15" fill="#E9EDFF"/>
   <text x="1128" y="333" fill="#4D6BFE" font-size="17" font-weight="700" text-anchor="middle">1</text>
@@ -92,18 +94,18 @@
   <circle cx="1128" cy="412" r="15" fill="#E9EDFF"/>
   <text x="1128" y="419" fill="#4D6BFE" font-size="17" font-weight="700" text-anchor="middle">2</text>
   <text x="1160" y="405" fill="#1C1D21" font-size="24" font-weight="650">A real folder</text>
-  <text x="1160" y="435" fill="#7B8291" font-size="20">~/DSH/session-&lt;id&gt;, mode 0700.</text>
+  <text x="1160" y="435" fill="#7B8291" font-size="20">~/DSH/session-&lt;uuid&gt; by default.</text>
 
   <circle cx="1128" cy="498" r="15" fill="#E9EDFF"/>
   <text x="1128" y="505" fill="#4D6BFE" font-size="17" font-weight="700" text-anchor="middle">3</text>
-  <text x="1160" y="491" fill="#1C1D21" font-size="24" font-weight="650">A real boundary</text>
-  <text x="1160" y="521" fill="#7B8291" font-size="20">workspace-write stops at that folder.</text>
+  <text x="1160" y="491" fill="#1C1D21" font-size="24" font-weight="650">DSH permissions</text>
+  <text x="1160" y="521" fill="#7B8291" font-size="20">DSH applies the active sandbox mode.</text>
 
   <rect x="1110" y="596" width="404" height="138" rx="16" fill="#FFFFFF" stroke="#E5E7EE"/>
   <text x="1134" y="632" fill="#8A92A6" font-size="17" font-weight="700" letter-spacing="1">AFTER THE FIRST MESSAGE</text>
-  <text x="1134" y="670" fill="#2A3040" font-size="22">The temporary group leaves.</text>
-  <text x="1134" y="702" fill="#2A3040" font-size="22">The conversation stays.</text>
-  <text x="1134" y="728" fill="#7B8291" font-size="18">Folder, cwd, sandbox: unchanged.</text>
+  <text x="1134" y="670" fill="#2A3040" font-size="22">The temporary group closes.</text>
+  <text x="1134" y="702" fill="#2A3040" font-size="22">Look in Ungrouped for the chat.</text>
+  <text x="1134" y="728" fill="#7B8291" font-size="18">Its files stay in place.</text>
 
   <text x="1110" y="790" fill="#9AA1B0" font-size="17">Illustration · synthetic data</text>
 </svg>

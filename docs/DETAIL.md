@@ -1,1 +1,1 @@
-![A dashed working-path container holding its own folder per conversation, and the started conversation settling into the sidebar's Ungrouped section](preview.svg)
+![Each scratch conversation has its own folder. After the first message, the conversation appears in Ungrouped in the sidebar.](preview.svg)
