@@ -55,15 +55,15 @@
   <g color="#4D6BFE"><use href="#i-autospace" x="234" y="146" width="28" height="28"/></g>
   <text x="296" y="158" fill="#171A21" font-size="34" font-weight="700" letter-spacing="-.4">Session autospace</text>
   <rect x="624" y="134" width="64" height="28" rx="14" fill="#F1F3F9"/>
-  <text x="656" y="153" fill="#7B8291" font-size="15" text-anchor="middle" font-weight="600">DSH</text>
-  <text x="296" y="192" fill="#6A7181" font-size="19">Choose a parent folder for new scratch conversations.</text>
+  <text x="656" y="153" fill="#7B8291" font-size="15" text-anchor="middle" font-weight="600">0.4.0</text>
+  <text x="296" y="192" fill="#6A7181" font-size="19">Give every conversation its own folder — even when you don’t pick a workspace.</text>
 
   <!-- card: working path -->
   <rect x="220" y="228" width="1160" height="286" rx="18" fill="#FFFFFF" stroke="#E8EAF0" filter="url(#card)"/>
   <text x="256" y="282" fill="#171A21" font-size="28" font-weight="650">Working path</text>
   <rect x="1238" y="258" width="106" height="30" rx="15" fill="#F1F3F9"/>
   <text x="1291" y="278" fill="#7B8291" font-size="15" text-anchor="middle" font-weight="600">Default</text>
-  <text x="256" y="316" fill="#7B8291" font-size="18">Each scratch conversation starts in a folder named after its session. DSH manages the sandbox policy.</text>
+  <text x="256" y="316" fill="#7B8291" font-size="18">Each conversation gets a folder named after its session; that folder is its working directory and sandbox boundary.</text>
   <text x="256" y="358" fill="#8A92A6" font-size="16">In use</text>
   <rect x="256" y="374" width="972" height="56" rx="10" fill="#FBFCFE" stroke="#DDE1EA" stroke-width="1.5"/>
   <text x="278" y="409" fill="#1E2637" font-size="21" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">~/DSH</text>
@@ -72,12 +72,12 @@
   <text x="315" y="469" fill="#2A3040" font-size="17" text-anchor="middle">Choose…</text>
   <rect x="388" y="444" width="188" height="38" rx="8" fill="#FFFFFF" stroke="#DDE1EA"/>
   <g color="#6A7181"><use href="#i-folder" x="404" y="452" width="20" height="20"/></g>
-  <text x="432" y="469" fill="#2A3040" font-size="17">Show in folder</text>
+  <text x="432" y="469" fill="#2A3040" font-size="17">Show in Finder</text>
   <rect x="590" y="444" width="168" height="38" rx="8" fill="#FFFFFF" stroke="#DDE1EA"/>
   <text x="674" y="469" fill="#2A3040" font-size="17" text-anchor="middle">Restore default</text>
   <rect x="1252" y="383" width="92" height="38" rx="8" fill="#EDF0FF" stroke="#C9D2FF"/>
   <text x="1298" y="408" fill="#4D6BFE" font-size="17" text-anchor="middle" font-weight="600">Save</text>
-  <text x="256" y="504" fill="#9AA1B0" font-size="16">A project’s instructions may apply if you choose a folder inside its tree.</text>
+  <text x="256" y="504" fill="#9AA1B0" font-size="16">Created on first use. A project’s AGENTS.md is inherited if this path sits inside that project.</text>
 
   <!-- card: features -->
   <rect x="220" y="538" width="1160" height="578" rx="18" fill="#FFFFFF" stroke="#E8EAF0" filter="url(#card)"/>
@@ -103,7 +103,7 @@
 
   <path d="M256 830h1088" stroke="#EEF0F4" stroke-width="1.5"/>
   <text x="256" y="856" fill="#1E2637" font-size="21">Move folders to the Trash</text>
-  <text x="256" y="882" fill="#8A92A6" font-size="17">Explicit cleanup can move a populated folder. Automatic cleanup only moves eligible empty folders.</text>
+  <text x="256" y="882" fill="#8A92A6" font-size="17">Deleting or abandoning a conversation moves its empty folder to the system Trash.</text>
   <rect x="1240" y="840" width="52" height="28" rx="14" fill="#4D6BFE"/>
   <circle cx="1278" cy="854" r="10" fill="#FFFFFF"/>
 
@@ -115,13 +115,13 @@
 
   <path d="M256 974h1088" stroke="#EEF0F4" stroke-width="1.5"/>
   <text x="256" y="1000" fill="#1E2637" font-size="21">Discard on switching away</text>
-  <text x="256" y="1026" fill="#8A92A6" font-size="17">Archive an idle blank on leaving. Turn off to keep the blank in Ungrouped.</text>
+  <text x="256" y="1026" fill="#8A92A6" font-size="17">Leaving a blank scratch conversation archives it and cleans up its folder.</text>
   <rect x="1240" y="984" width="52" height="28" rx="14" fill="#4D6BFE"/>
   <circle cx="1278" cy="998" r="10" fill="#FFFFFF"/>
 
   <path d="M256 1046h1088" stroke="#EEF0F4" stroke-width="1.5"/>
   <text x="256" y="1072" fill="#1E2637" font-size="21">Reclaim untouched conversations</text>
-  <text x="256" y="1098" fill="#8A92A6" font-size="17">Reclaim eligible idle blanks on startup. Set 0 to turn off automatic reclaim.</text>
+  <text x="256" y="1098" fill="#8A92A6" font-size="17">Blank conversations older than this are archived and cleaned up when the plugin starts. 0 keeps them.</text>
   <rect x="1170" y="1056" width="76" height="38" rx="8" fill="#FBFCFE" stroke="#DDE1EA"/>
   <text x="1208" y="1082" fill="#1E2637" font-size="18" text-anchor="middle">24</text>
   <text x="1300" y="1082" fill="#7B8291" font-size="17">hours</text>
@@ -130,9 +130,9 @@
   <rect x="220" y="1140" width="1160" height="650" rx="18" fill="#FFFFFF" stroke="#E8EAF0" filter="url(#card)"/>
   <text x="256" y="1194" fill="#171A21" font-size="28" font-weight="650">Scratch conversations</text>
   <text x="256" y="1224" fill="#8A92A6" font-size="17">6 total · ≈ 184 MB · 1 new · missing: 1</text>
-  <rect x="1216" y="1170" width="128" height="38" rx="8" fill="#FFFFFF" stroke="#DDE1EA"/>
-  <g color="#6A7181"><use href="#i-refresh" x="1232" y="1180" width="20" height="20"/></g>
-  <text x="1260" y="1196" fill="#2A3040" font-size="17">Refresh</text>
+  <rect x="1260" y="1170" width="128" height="38" rx="8" fill="#FFFFFF" stroke="#DDE1EA"/>
+  <g color="#6A7181"><use href="#i-refresh" x="1276" y="1180" width="20" height="20"/></g>
+  <text x="1304" y="1196" fill="#2A3040" font-size="17">Refresh</text>
 
   <rect x="256" y="1242" width="392" height="44" rx="9" fill="#FBFCFE" stroke="#DDE1EA"/>
   <g color="#8A92A6"><use href="#i-search" x="274" y="1254" width="20" height="20"/></g>
@@ -218,7 +218,7 @@
   <!-- maintenance -->
   <text x="256" y="1710" fill="#171A21" font-size="20" font-weight="650">Maintenance</text>
   <rect x="256" y="1726" width="226" height="36" rx="8" fill="#FFFFFF" stroke="#DDE1EA"/>
-  <text x="274" y="1750" fill="#2A3040" font-size="16">Reclaim idle blanks</text>
+  <text x="274" y="1750" fill="#2A3040" font-size="16">Reclaim new conversations</text>
   <text x="452" y="1750" fill="#9AA1B0" font-size="15">(1)</text>
   <rect x="494" y="1726" width="196" height="36" rx="8" fill="#FFFFFF" stroke="#DDE1EA"/>
   <text x="512" y="1750" fill="#2A3040" font-size="16">Clean orphan folders</text>
@@ -229,5 +229,5 @@
 
   <!-- footer -->
   <text x="220" y="1840" fill="#9AA1B0" font-size="16">While a conversation is staged, the sidebar shows a temporary “No workspace” group beside any Ungrouped group it already has.</text>
-  <text x="220" y="1866" fill="#9AA1B0" font-size="16">Archiving keeps files. Moving an owned folder to Trash requires an explicit choice or an eligible blank cleanup.</text>
+  <text x="220" y="1866" fill="#9AA1B0" font-size="16">Deleting means archive + move the folder to the system Trash. Disabling the plugin restores the stock DSH surfaces and keeps every conversation.</text>
 </svg>

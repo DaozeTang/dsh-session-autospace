@@ -26,9 +26,9 @@
   <rect width="1600" height="800" fill="url(#glow)"/>
 
   <text x="100" y="104" fill="#4D6BFE" font-size="22" font-weight="700" letter-spacing="4">DSH PLUGIN</text>
-  <text x="100" y="182" fill="#171A21" font-size="56" font-weight="700" letter-spacing="-1.2">No workspace selected.</text>
-  <text x="100" y="250" fill="#171A21" font-size="56" font-weight="700" letter-spacing="-1.2">A folder of its own.</text>
-  <text x="100" y="310" fill="#646A77" font-size="27">Each scratch conversation starts in a new working directory.</text>
+  <text x="100" y="182" fill="#171A21" font-size="56" font-weight="700" letter-spacing="-1.2">One conversation, one folder,</text>
+  <text x="100" y="250" fill="#171A21" font-size="56" font-weight="700" letter-spacing="-1.2">its own sandbox.</text>
+  <text x="100" y="310" fill="#646A77" font-size="27">“No workspace” is now a first-class way to start a conversation.</text>
 
   <rect x="100" y="356" width="700" height="366" rx="24" fill="#FFFFFF" filter="url(#cardShadow)"/>
   <g color="#4D6BFE"><use href="#i-folder" x="132" y="388" width="30" height="30"/></g>
@@ -41,7 +41,7 @@
   <g color="#4D6BFE"><use href="#i-folder" x="174" y="477" width="32" height="32"/></g>
   <text x="222" y="503" fill="#171A21" font-size="24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">session-8f6c…</text>
   <rect x="540" y="478" width="184" height="30" rx="15" fill="#4D6BFE"/>
-  <text x="632" y="499" fill="#FFFFFF" font-size="18" text-anchor="middle" font-weight="600">initial cwd</text>
+  <text x="632" y="499" fill="#FFFFFF" font-size="18" text-anchor="middle" font-weight="600">cwd + sandbox</text>
 
   <g color="#8A92A6"><use href="#i-folder" x="174" y="551" width="32" height="32"/></g>
   <text x="222" y="577" fill="#596172" font-size="24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">session-2a91…</text>
@@ -73,5 +73,5 @@
   <text x="980" y="662" fill="#596172" font-size="21">Regex notes</text>
   <text x="980" y="696" fill="#596172" font-size="21">Release notes draft</text>
 
-  <text x="100" y="768" fill="#7B8291" font-size="21">DSH applies the session’s sandbox mode and any additional writable roots to its current working directory.</text>
+  <text x="100" y="768" fill="#7B8291" font-size="21">Each folder becomes that conversation’s working directory and its <tspan font-family="ui-monospace, SFMono-Regular, Menlo, monospace">workspace-write</tspan> boundary. Nothing is shared.</text>
 </svg>

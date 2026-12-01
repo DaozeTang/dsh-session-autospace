@@ -1,22 +1,30 @@
 /**
  * Session Autospace — Host half.
- * A scratch conversation starts in its own folder and a temporary workspace.
- * After the first turn, the Host retires that registration so DSH can list the
- * conversation in Ungrouped. DSH controls the effective cwd and sandbox policy.
  *
- * A per-profile ownership journal lets the Host resume interrupted creation and
- * cleanup. Before moving a folder, it checks its identity, activity and claims
- * from other sessions and workspaces.
+ * Gives "no workspace" first-class treatment: for a new conversation the plugin
+ * mints a real session id, creates `<working path>/<session id>` as a directory,
+ * registers that directory as a temporary workspace titled "No workspace", and
+ * creates the blank session inside it. The session's immutable header cwd — and
+ * therefore its `workspace-write` sandbox boundary — is that directory. On the
+ * first `turn/start` the temporary workspace registration is deleted, so the
+ * conversation falls into the sidebar's own Ungrouped section while its cwd,
+ * folder, and history stay exactly where they are.
+ *
+ * Everything is registered inside `apply` behind `ctx.effect`/`ctx.inject`, so
+ * disabling the plugin (or switching a feature off) removes the routes, the
+ * listener, and the sweep without touching DSH configuration, session logs, or
+ * existing workspace records. The only durable effects are the ones a user
+ * action asks for: one directory, one workspace registration, one session.
  *
  * @module dsh-session-autospace
  */
 
 import { execFile } from 'node:child_process'
-import { accessSync, constants as FS_CONSTANTS, statSync } from 'node:fs'
-import { access, lstat, mkdir, opendir, readdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
+import { constants as FS_CONSTANTS } from 'node:fs'
+import { access, lstat, mkdir, readdir, readFile, realpath, rename, rmdir, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
-import { basename, dirname, format, isAbsolute, join, parse, relative, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { homedir } from 'node:os'
 
 /** URL prefix shared by every route this plugin serves. */
@@ -27,6 +35,9 @@ const SESSION_ID_PATTERN = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 
 /** Request bodies are tiny JSON objects; anything larger is hostile. */
 const MAX_BODY_BYTES = 64 * 1024
+
+/** Localized titles the temporary workspace may carry; used to recognize leftovers. */
+const SCRATCH_TITLES = ['No workspace', '不指定工作区', 'No workspace for this conversation', '本次对话不指定工作区']
 
 /** Inventory walk bounds: a scratch folder holds a conversation's files, not a backup. */
 const MEASURE_ENTRY_LIMIT = 20_000
@@ -39,11 +50,17 @@ const SETTLE_BACKOFF = [200, 800, 2000]
 const ARCHIVE_SETTLE_TIMEOUT_MS = 5_000
 const ARCHIVE_SETTLE_POLL_MS = 50
 
+/** `/prepare` idempotency window for a repeated request id. */
+const PREPARE_IDEMPOTENCY_MS = 30_000
+
 /** `/inventory` cache lifetime. */
 const INVENTORY_TTL_MS = 10_000
 
 /** A folder younger than this may still be waiting for its session; never treat it as an orphan. */
 const ORPHAN_GRACE_MS = 15_000
+
+/** Activating the plugin must not settle a conversation prepared in the same moment. */
+const SWEEP_GRACE_MS = 10_000
 
 /** The last new-conversation choice this plugin remembers. */
 const PICK_KINDS = ['scratch', 'workspace']
@@ -69,7 +86,6 @@ const DEFAULTS = {
 function fail(code, message) {
   const error = new Error(message ?? code)
   error.code = code
-  error.autospace = true
   return error
 }
 
@@ -108,34 +124,19 @@ export async function waitForSessionIdle(ctx, sessionId, options = {}) {
   const pollMs = Number.isFinite(Number(options.pollMs))
     ? Math.max(1, Number(options.pollMs))
     : ARCHIVE_SETTLE_POLL_MS
-  const unknown = { idle: false, activity: [], observed: false }
-  if (typeof ctx.waterfall !== 'function') return unknown
-  // Zero requests a single observation; providers can still require asynchronous I/O.
-  const deadline = Date.now() + (timeoutMs || ARCHIVE_SETTLE_TIMEOUT_MS)
-  let activity
-  do {
-    let timer
-    try {
-      const empty = Promise.resolve([])
-      const result = ctx.waterfall('workspace/session-activity', { sessionId }, () => empty)
-      // Cordis returns the terminal callback directly when there are no providers.
-      if (result === empty) return unknown
-      activity = await Promise.race([
-        result,
-        new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())) }),
-      ])
-    } catch {
-      return unknown
-    } finally {
-      clearTimeout(timer)
-    }
-    if (!Array.isArray(activity)) return unknown
+  // Older/composed Hosts without the waterfall still retain the summary-based
+  // admission check in the caller; there is no stronger signal to poll there.
+  if (typeof ctx.waterfall !== 'function') return { idle: true, activity: [], observed: false }
+  const deadline = Date.now() + timeoutMs
+  let activity = []
+  while (true) {
+    activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+    if (!Array.isArray(activity)) return { idle: false, activity: [], observed: true }
     if (activity.length === 0) return { idle: true, activity, observed: true }
     const remaining = deadline - Date.now()
-    if (timeoutMs === 0 || remaining <= 0) break
+    if (remaining <= 0) return { idle: false, activity, observed: true }
     await delay(Math.min(pollMs, remaining))
-  } while (Date.now() < deadline)
-  return { idle: false, activity, observed: true }
+  }
 }
 
 /**
@@ -169,7 +170,7 @@ function validateConfigPatch(patch) {
   if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) throw fail('CONFIG_INVALID', 'expected an object')
   const next = {}
   for (const [key, value] of Object.entries(patch)) {
-    if (!Object.hasOwn(DEFAULTS, key)) throw fail('CONFIG_INVALID', 'Unknown configuration field')
+    if (!(key in DEFAULTS)) throw fail('CONFIG_INVALID', `unknown field: ${key}`)
     if (key === 'workspaceRoot') {
       if (typeof value !== 'string') throw fail('CONFIG_INVALID', 'workspaceRoot must be a string')
       const trimmed = value.trim()
@@ -224,27 +225,52 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload))
 }
 
-/** The authenticated Peer selected for this request must represent the Host owner. */
-function ownerRejection(peer) {
-  return peer?.principal?.kind === 'owner' && peer.authenticated !== false && !peer.signal?.aborted ? undefined : 403
+/**
+ * Decide whether one request may run.
+ *
+ * DSH admits a registered route before its handler: the WebServer applies the
+ * browser-trust fence and the composed authentication, then hands the admitted
+ * Peer to the handler. A request that arrived with a Peer was therefore checked
+ * by the Host itself, and asking again would fail — the connection service
+ * re-enters this plugin's Context for `connection.authentication`, a service a
+ * route plugin does not inject. Hosts that pass no Peer still get the local
+ * fence below.
+ * @param connection - the composition's connection service, read lazily.
+ * @param req - incoming request (only headers are read).
+ * @param peer - the Peer the Host admitted for this request, when it passes one.
+ * @returns a rejection status, or undefined when admitted.
+ */
+function admissionRejection(connection, req, peer) {
+  if (peer !== undefined && peer !== null) return undefined
+  return rejectionOf(connection, req)
 }
 
-/** A legacy rejection-only API can refuse a request, but cannot establish its owner. */
-function rejectionStatus(value) {
-  return Number.isInteger(value) && value >= 400 && value <= 599 ? value : 503
-}
-
-/** Older carriers omit the handler Peer. Ask Connection to authenticate this request. */
-function fallbackRejection(ctx, req) {
-  try {
-    const connection = ctx.get('connection')
-    if (typeof connection?.admit === 'function') {
-      const admission = connection.admit(req)
-      if (!admission || typeof admission !== 'object') return 503
-      if ('rejection' in admission) return rejectionStatus(admission.rejection)
-      return 'peer' in admission ? ownerRejection(admission.peer) : 503
+/**
+ * Fallback fence for a Host that hands the handler no Peer and leaves admission
+ * to the plugin.
+ * @param connection - the composition's connection service.
+ * @param req - incoming request (only headers are read).
+ * @returns a rejection status, or undefined when admitted.
+ */
+function rejectionOf(connection, req) {
+  if (connection === undefined || connection === null) return 503
+  const admit = connection.admit
+  if (typeof admit === 'function') {
+    try {
+      const admission = admit.call(connection, req)
+      if (admission !== null && typeof admission === 'object') {
+        if ('rejection' in admission) return admission.rejection
+        if ('peer' in admission) return undefined
+      }
+      return 503
+    } catch {
+      return 503
     }
-    return rejectionStatus(connection?.requestRejection?.(req))
+  }
+  const reject = connection.requestRejection
+  if (typeof reject !== 'function') return 503
+  try {
+    return reject.call(connection, req) ?? undefined
   } catch {
     return 503
   }
@@ -262,55 +288,46 @@ export function configuredRoot(config) {
   return value
 }
 
-/** Inspect the target or its closest existing parent without creating anything. */
-async function inspectRoot(input) {
-  // A trailing separator otherwise makes lstat follow even a dangling final link.
-  const target = format(parse(input))
-  if (!isAbsolute(target) || target.includes('\0')) throw fail('ROOT_INVALID', 'The working path must be absolute and contain no NUL bytes')
-  const facts = { path: target, exists: false, writable: false, projectBase: null }
-  for (let candidate = target; ; candidate = dirname(candidate)) {
-    let info
-    try {
-      info = await lstat(candidate)
-    } catch (error) {
-      if (error?.code === 'ENOENT' && dirname(candidate) !== candidate) continue
-      return { ...facts, code: error?.code === 'ENOTDIR' ? 'ROOT_INVALID' : 'ROOT_UNWRITABLE' }
-    }
-    facts.exists = candidate === target
-    try {
-      const directory = await realpath(candidate)
-      if (info.isSymbolicLink()) info = await lstat(directory)
-      if (!info.isDirectory()) return { ...facts, code: 'ROOT_INVALID' }
-      facts.projectBase = directory
-      facts.path = facts.exists ? directory : join(directory, relative(candidate, target))
-      // Honor a deliberately read-only directory even for a privileged POSIX host.
-      if (process.platform !== 'win32' && (!(info.mode & 0o222) || !(info.mode & 0o111))) {
-        return { ...facts, code: 'ROOT_UNWRITABLE' }
-      }
-      await access(directory, FS_CONSTANTS.W_OK | FS_CONSTANTS.X_OK)
-      return { ...facts, writable: true }
-    } catch (error) {
-      const invalid = ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error?.code)
-      return { ...facts, code: invalid ? 'ROOT_INVALID' : 'ROOT_UNWRITABLE' }
-    }
-  }
-}
-
-/** Resolve a writable directory using the same filesystem checks as the settings probe. */
+/**
+ * Resolve the working path and make sure it is a writable, real directory.
+ * @param config - effective config.
+ * @returns its `fs.realpath`, created recursively when missing.
+ */
 async function ensureRoot(config) {
   const target = configuredRoot(config)
-  let facts = await inspectRoot(target)
-  if (facts.writable && !facts.exists) {
-    try {
-      await mkdir(facts.path, { recursive: true })
-    } catch {
-      throw fail('ROOT_UNWRITABLE', 'The working directory could not be created')
-    }
-    facts = await inspectRoot(target)
+  if (!isAbsolute(target)) throw fail('ROOT_INVALID', 'The working path must be an absolute path')
+  if (target.includes('\0')) throw fail('ROOT_INVALID', 'The working path contains a NUL byte')
+  try {
+    await mkdir(target, { recursive: true })
+  } catch (error) {
+    throw fail('ROOT_UNWRITABLE', messageOf(error))
   }
-  if (facts.writable && facts.exists) return facts.path
-  if (facts.code === 'ROOT_INVALID') throw fail('ROOT_INVALID', 'The working path must resolve to a directory')
-  throw fail('ROOT_UNWRITABLE', 'The working directory is inaccessible or cannot be written')
+  let real
+  try {
+    real = await realpath(target)
+  } catch (error) {
+    throw fail('ROOT_INVALID', messageOf(error))
+  }
+  const info = await lstat(real)
+  if (!info.isDirectory()) throw fail('ROOT_INVALID', 'The working path is not a directory')
+  try {
+    await access(real, FS_CONSTANTS.W_OK | FS_CONSTANTS.X_OK)
+  } catch (error) {
+    throw fail('ROOT_UNWRITABLE', messageOf(error))
+  }
+  return real
+}
+
+/**
+ * Whether one path is a scratch folder directly under the root.
+ * @param path - candidate path.
+ * @param root - resolved root.
+ * @returns true for `<root>/session-<uuid>`.
+ */
+function isScratchPath(path, root) {
+  const trimmed = String(path)
+  if (!SESSION_ID_PATTERN.test(basename(trimmed))) return false
+  return dirname(trimmed) === root
 }
 
 /**
@@ -336,54 +353,42 @@ async function detectProjectRoot(path) {
   return null
 }
 
-/** Stream a bounded directory walk. Count links themselves and expose partial measurements. */
+/**
+ * Measure one directory within fixed bounds.
+ * @param path - directory path.
+ * @returns byte and entry counts.
+ */
 async function measure(path) {
-  const size = { bytes: 0, files: 0, complete: true }
-  const directories = [{ path, depth: 0 }]
-  const pending = []
+  let bytes = 0
+  let files = 0
   let entries = 0
-  async function countFile(child) {
+  const queue = [{ path, depth: 0 }]
+  for (let cursor = 0; cursor < queue.length && entries < MEASURE_ENTRY_LIMIT; cursor += 1) {
+    const current = queue[cursor]
+    let dirents
     try {
-      const info = await lstat(child)
-      if (info.isDirectory()) {
-        size.complete = false
-        return
-      }
-      size.bytes += info.size
-      size.files += 1
+      dirents = await readdir(current.path, { withFileTypes: true })
     } catch {
-      size.complete = false
+      continue
     }
-  }
-  scan: for (const current of directories) {
-    try {
-      if (await realpath(current.path) !== current.path) {
-        size.complete = false
+    for (const dirent of dirents) {
+      entries += 1
+      if (entries > MEASURE_ENTRY_LIMIT) break
+      const child = join(current.path, dirent.name)
+      if (dirent.isDirectory()) {
+        if (current.depth < MEASURE_DEPTH_LIMIT) queue.push({ path: child, depth: current.depth + 1 })
         continue
       }
-      for await (const entry of await opendir(current.path)) {
-        if (++entries > MEASURE_ENTRY_LIMIT) {
-          size.complete = false
-          break scan
-        }
-        const child = join(current.path, entry.name)
-        if (entry.isDirectory()) {
-          if (current.depth < MEASURE_DEPTH_LIMIT) directories.push({ path: child, depth: current.depth + 1 })
-          else size.complete = false
-        } else {
-          pending.push(countFile(child))
-          if (pending.length === 16) {
-            await Promise.all(pending)
-            pending.length = 0
-          }
-        }
+      files += 1
+      try {
+        const info = await lstat(child)
+        bytes += Number(info.size) || 0
+      } catch {
+        // A file that vanished mid-walk contributes nothing.
       }
-    } catch {
-      size.complete = false
     }
   }
-  await Promise.all(pending)
-  return size
+  return { bytes, files }
 }
 
 /**
@@ -393,115 +398,114 @@ async function measure(path) {
  */
 async function isEmptyDir(path) {
   try {
-    if (!(await lstat(path)).isDirectory()) return false
-    const dir = await opendir(path)
-    try {
-      return await dir.read() === null
-    } finally {
-      await dir.close()
-    }
+    const dirents = await readdir(path)
+    return dirents.length === 0
   } catch {
     return false
   }
 }
 
-/** Determine which recoverable move this process can actually attempt. */
-function trashBackend() {
+/**
+ * Remove one directory only when it is already empty.
+ * @param path - directory path.
+ * @returns true when it was removed.
+ */
+async function removeIfEmpty(path) {
   try {
-    const shell = createRequire(import.meta.url)('electron')?.shell
-    if (typeof shell?.trashItem === 'function') return { method: 'electron', shell }
+    await rmdir(path)
+    return true
   } catch {
-    // Standalone hosts can still use a native helper.
+    return false
   }
-  let method
-  let candidates
-  if (process.platform === 'darwin') {
-    method = 'osascript'
-    candidates = ['/usr/bin/osascript']
-  } else if (process.platform === 'linux') {
-    method = 'gio'
-    candidates = (process.env.PATH ?? '').split(':').filter(isAbsolute).map(dir => join(dir, 'gio'))
-  } else {
-    // The Windows VisualBasic helper may permanently delete in service sessions.
-    return { method: 'none' }
-  }
-  for (const file of candidates) {
-    try {
-      accessSync(file, FS_CONSTANTS.X_OK)
-      if (statSync(file).isFile()) return { method, file }
-    } catch {
-      // Try the next installed helper.
-    }
-  }
-  return { method: 'none' }
 }
 
-/** Availability is best effort; a volume or OS permission can still refuse a move. */
+/**
+ * Which mechanism this process can use to move a folder to the system Trash.
+ * @returns `electron`, `osascript`, `gio`, `powershell`, or `none`.
+ */
 export function trashMethod() {
-  return trashBackend().method
+  try {
+    const electron = createRequire(import.meta.url)('electron')
+    if (electron !== null && typeof electron === 'object' && typeof electron.shell?.trashItem === 'function') return 'electron'
+  } catch {
+    // Not running inside Electron (or the module cannot be resolved here).
+  }
+  if (process.platform === 'darwin') return 'osascript'
+  if (process.platform === 'linux') return 'gio'
+  if (process.platform === 'win32') return 'powershell'
+  return 'none'
 }
 
-const FINDER_TRASH = [
-  'on run argv',
-  '  set targetFile to POSIX file (item 1 of argv)',
-  '  tell application "Finder" to delete targetFile',
-  'end run',
-].join('\n')
+/**
+ * Run one helper command and reject on a non-zero exit.
+ * @param file - executable.
+ * @param args - arguments.
+ * @returns the command's stdout.
+ */
+function run(file, args) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(file, args, { timeout: 20_000 }, (error, stdout) => {
+      if (error) rejectPromise(error)
+      else resolvePromise(String(stdout))
+    })
+  })
+}
 
-/** Pass the target as one literal argument to the selected OS helper. */
+/**
+ * Move one absolute path to the system Trash. Never hard-deletes: when no
+ * mechanism answers, the caller reports TRASH_UNAVAILABLE and the UI falls back
+ * to revealing the folder.
+ * @param path - absolute directory path.
+ * @returns the mechanism used.
+ */
 export async function trashPath(path) {
-  if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) throw fail('ROOT_INVALID', 'Expected an absolute folder path')
-  const { method, file, shell } = trashBackend()
-  if (method === 'none') throw fail('TRASH_UNAVAILABLE', 'No system Trash helper is available')
   try {
-    if (method === 'electron') {
-      await shell.trashItem(path)
-    } else {
-      const args = method === 'osascript' ? ['-e', FINDER_TRASH, path] : ['trash', '--', path]
-      await new Promise((resolve, reject) => {
-        execFile(file, args, { timeout: 20_000 }, error => error ? reject(error) : resolve())
-      })
+    const electron = createRequire(import.meta.url)('electron')
+    if (electron !== null && typeof electron === 'object' && typeof electron.shell?.trashItem === 'function') {
+      await electron.shell.trashItem(path)
+      return 'electron'
     }
-    return method
   } catch {
-    throw fail('TRASH_UNAVAILABLE', 'The system Trash could not complete the move')
+    // Fall through to the platform commands.
   }
+  if (process.platform === 'darwin') {
+    await run('osascript', ['-e', `tell application "Finder" to delete POSIX file ${JSON.stringify(path)}`])
+    return 'osascript'
+  }
+  if (process.platform === 'linux') {
+    await run('gio', ['trash', path])
+    return 'gio'
+  }
+  if (process.platform === 'win32') {
+    const script = [
+      'Add-Type -AssemblyName Microsoft.VisualBasic',
+      `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(${JSON.stringify(path)},'OnlyErrorDialogs','SendToRecycleBin')`,
+    ].join('; ')
+    await run('powershell', ['-NoProfile', '-NonInteractive', '-Command', script])
+    return 'powershell'
+  }
+  throw fail('TRASH_UNAVAILABLE', 'No Trash mechanism is available on this platform')
 }
 
 /**
  * Register the Host half.
  * @param ctx - the plugin's Cordis context.
  * @param rawConfig - the row config from the bundle patch or the user's patch.
- * @param options - optional system Trash adapter for isolated hosts and tests.
  */
-export function apply(ctx, rawConfig, options = {}) {
-  const moveToTrash = options.trash ?? trashPath
+export function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig)
   const log = typeof ctx.logger === 'function' ? ctx.logger('session-autospace') : console
-  const records = new Map()
+  /** sessionId -> { workspaceId, path, createdAt, locale, attempts } */
   const staged = new Map()
+  const recentPrepares = new Map()
   const inflightPrepares = new Map()
   let inventoryCache
   let sweepReport = null
-  let disposed = false
-  const journalFile = memoryFile('ownership')
-  // One queue spans overlapping Cordis generations during reload.
-  const queueKey = Symbol.for('dsh-session-autospace.ownership-queues')
-  const queues = globalThis[queueKey] ??= new Map()
-  const queue = queues.get(journalFile) ?? { tail: Promise.resolve(), users: 0, revision: 0 }
-  queues.set(journalFile, queue)
-  queue.users += 1
-  let journalRevision = -1
-  ctx.effect(() => () => {
-    disposed = true
-    queue.users -= 1
-    void queue.tail.then(() => {
-      if (!queue.users && queues.get(journalFile) === queue) queues.delete(journalFile)
-    })
-  })
+  /** Serialize prepare and management so deletion cannot race an in-flight prepare. */
+  let chain = Promise.resolve()
   /** Last new-conversation choice: `'scratch'`, `'workspace'`, or null. */
   let lastPick = null
-
+  let lastPickAt = 0
   /** Read once at activation; every route that touches the choice awaits it. */
   let memoryReady = Promise.resolve()
   /** One durable write chain for the remembered choice. */
@@ -512,14 +516,14 @@ export function apply(ctx, rawConfig, options = {}) {
    * working path, so a root change or a profile rebuild keeps the preference.
    * @returns the absolute path.
    */
-  function memoryFile(kind = 'last-pick') {
+  function memoryFile() {
     const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.trim() !== ''
       ? process.env.DSH_HOME.trim()
       : join(homedir(), '.dsh')
     const profile = typeof process.env.DSH_PROFILE === 'string' && process.env.DSH_PROFILE.trim() !== ''
       ? process.env.DSH_PROFILE.trim().replace(/[^A-Za-z0-9._-]+/g, '-')
       : 'default'
-    return join(home, 'session-autospace', `${kind}-${profile}.json`)
+    return join(home, 'session-autospace', `last-pick-${profile}.json`)
   }
 
   /**
@@ -531,8 +535,10 @@ export function apply(ctx, rawConfig, options = {}) {
     try {
       const value = JSON.parse(await readFile(memoryFile(), 'utf8'))
       lastPick = PICK_KINDS.includes(value?.kind) ? value.kind : null
+      lastPickAt = Number.isFinite(Number(value?.at)) ? Number(value.at) : 0
     } catch {
       lastPick = null
+      lastPickAt = 0
     }
   }
 
@@ -547,18 +553,17 @@ export function apply(ctx, rawConfig, options = {}) {
     await memoryReady.catch(() => {})
     const at = Date.now()
     lastPick = kind
-
+    lastPickAt = at
     const file = memoryFile()
     lastPickWrite = lastPickWrite.then(async () => {
       await mkdir(dirname(file), { recursive: true })
-      const temporary = `${file}.${randomUUID()}.tmp`
+      const temporary = `${file}.${process.pid}.${at}.tmp`
       await writeFile(temporary, `${JSON.stringify({ version: 1, kind, at })}\n`, { mode: 0o600 })
       await rename(temporary, file)
     }).catch((error) => {
       log.warn?.(`could not save the last choice: ${messageOf(error)}`)
     })
     await lastPickWrite
-    journalRevision = ++queue.revision
     return { kind, at }
   }
 
@@ -570,85 +575,48 @@ export function apply(ctx, rawConfig, options = {}) {
    * @returns the task's result.
    */
   function serial(task) {
-    const run = queue.tail.then(async () => {
-      if (disposed) throw fail('HOST_UNAVAILABLE', 'The plugin is reloading')
-      if (journalRevision !== queue.revision) {
-        await loadJournal()
-        await loadMemory()
-      }
-      return task()
-    })
-    queue.tail = run.catch(() => {})
+    const run = chain.then(task, task)
+    chain = run.then(() => undefined, () => undefined)
     return run
   }
 
-  function indexRecords(items) {
-    records.clear()
-    staged.clear()
-    for (const item of items) {
-      const record = { ...item, path: join(item.root, item.sessionId) }
-      records.set(record.sessionId, record)
-      if (record.phase === 'staged' && record.workspaceId) staged.set(record.sessionId, record)
+  /**
+   * Forget every prepare receipt that could hand out one archived/deleted
+   * Session. Without this, a repeated request id bypasses reusableEntry's
+   * archived-session check for the whole idempotency window.
+   * @param sessionId - Session that must never be returned by a cached prepare.
+   */
+  function forgetPreparedSession(sessionId) {
+    const id = String(sessionId)
+    for (const [requestId, record] of recentPrepares) {
+      if (String(record.value?.sessionId ?? '') === id) recentPrepares.delete(requestId)
     }
-  }
-
-  async function loadJournal() {
-    let items = []
-    try {
-      const saved = JSON.parse(await readFile(journalFile, 'utf8'))
-      if (saved.version !== 1 || !Array.isArray(saved.records)) throw new Error('Invalid ownership journal')
-      items = saved.records
-      for (const item of items) {
-        if (!item || !SESSION_ID_PATTERN.test(item.sessionId) || typeof item.root !== 'string' || !isAbsolute(item.root)
-          || !['allocating', 'preparing', 'staged', 'settled'].includes(item.phase)
-          || (item.allocation != null && !/^\.autospace-[0-9a-f-]{36}$/.test(item.allocation))
-          || !Array.isArray(item.receipts)) throw new Error('Invalid ownership record')
-      }
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw fail('OWNERSHIP_UNAVAILABLE', 'The ownership journal cannot be read')
-    }
-    indexRecords(items)
-    journalRevision = queue.revision
-  }
-
-  async function saveRecord(record) {
-    const next = new Map(records)
-    next.set(record.sessionId, record)
-    const items = [...next.values()]
-    const temporary = `${journalFile}.${randomUUID()}.tmp`
-    try {
-      await mkdir(dirname(journalFile), { recursive: true, mode: 0o700 })
-      await writeFile(temporary, JSON.stringify({ version: 1, records: items }), { mode: 0o600, flag: 'wx', flush: true })
-      await rename(temporary, journalFile)
-    } catch {
-      throw fail('OWNERSHIP_UNAVAILABLE', 'Could not save the ownership journal')
-    }
-    indexRecords(items)
-    journalRevision = ++queue.revision
-    inventoryCache = undefined
-    return records.get(record.sessionId)
   }
 
   /**
    * Archive through the authoritative registry, preserving its activity refusal
-   * as a stable Session-running error.
+   * as a stable Session-running error and invalidating prepare receipts only
+   * after the archive is durable.
    * @param sessionId - Session to archive.
    * @param options - whether the user confirmed stopping current work.
    */
   async function archiveSession(sessionId, options = {}) {
     const wr = ctx.get('workspaceRegistry')
     if (wr === undefined) throw fail('HOST_UNAVAILABLE', 'The workspace registry is unavailable')
-
+    // Revoke the receipt before the durable write begins. A prepare retry that
+    // arrives while this archive is awaiting must queue behind management, not
+    // observe the old receipt and return a Session that is being deleted.
+    forgetPreparedSession(sessionId)
     try {
       await wr.archiveSession(sessionId, options.stopActivity === true ? { stopActivity: true } : {})
     } catch (error) {
       const activity = Array.isArray(error?.activity) ? error.activity : []
       if (activity.length > 0 || error?.name === 'WorkspaceActiveSessionError') {
-        const refusal = fail('SESSION_RUNNING', 'This conversation still has running work')
+        const refusal = fail('SESSION_RUNNING', messageOf(error))
         refusal.activity = activity
         throw refusal
       }
-      throw fail('ARCHIVE_FAILED', 'The workspace registry could not archive this conversation')
+      throw fail('ARCHIVE_FAILED', messageOf(error))
     }
   }
 
@@ -660,12 +628,8 @@ export function apply(ctx, rawConfig, options = {}) {
     const sc = ctx.get('sessionController')
     if (sc === undefined) throw fail('HOST_UNAVAILABLE', 'The session controller is unavailable')
     const value = await sc.list({}, new AbortController().signal)
-    if (!Array.isArray(value?.items)) throw fail('HOST_UNAVAILABLE', 'The session list is unavailable')
     const map = new Map()
-    for (const item of value.items) {
-      if (!item?.sessionId) throw fail('HOST_UNAVAILABLE', 'The session list is incomplete')
-      map.set(String(item.sessionId), item)
-    }
+    for (const item of value?.items ?? []) map.set(String(item.sessionId), item)
     return map
   }
 
@@ -694,143 +658,24 @@ export function apply(ctx, rawConfig, options = {}) {
   }
 
   /**
-   * Read a canonical directory's filesystem identity. Replacement folders and
-   * symlinks must not inherit the receipt recorded for the original directory.
+   * Delete one temporary workspace registration, retrying the transient failures.
+   * @param workspaceId - registration id.
+   * @returns true when the registration is gone.
    */
-  async function directoryIdentity(path) {
-    const info = await lstat(path, { bigint: true })
-    if (!info.isDirectory() || await realpath(path) !== path) return null
-    if (info.ino === 0n) return null
-    return `${info.dev}:${info.ino}`
-  }
-
-  async function folderState(record) {
-    if (!record?.identity) return 'unverified'
-    try {
-      return await directoryIdentity(record.path) === record.identity ? 'owned' : 'unverified'
-    } catch (error) {
-      return error?.code === 'ENOENT' ? 'missing' : 'unverified'
-    }
-  }
-
-  function publicError(error, fallback = 'INTERNAL') {
-    if (error?.autospace === true) return { code: error.code, message: error.message }
-    return { code: fallback, message: 'The host could not complete this operation' }
-  }
-
-  function inside(parent, child) {
-    const suffix = relative(parent, child)
-    return !isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith(`..${sep}`)
-  }
-
-  async function canonicalClaim(path) {
-    if (!isAbsolute(path)) throw fail('OWNERSHIP_UNAVAILABLE', 'A working directory cannot be verified')
-    try {
-      return await realpath(path)
-    } catch (error) {
-      const parent = dirname(path)
-      if (error?.code !== 'ENOENT' || parent === path) throw error
-      return join(await canonicalClaim(parent), basename(path))
-    }
-  }
-
-  async function allClaims(known = undefined) {
+  async function deleteWorkspace(workspaceId) {
     const wr = ctx.get('workspaceRegistry')
-    if (!wr) throw fail('HOST_UNAVAILABLE', 'The workspace registry is unavailable')
-    const claims = []
-    const canonical = new Map()
-    const add = async (path, claim) => {
-      if (typeof path !== 'string' || !path) throw fail('OWNERSHIP_UNAVAILABLE', 'A working directory cannot be verified')
-      if (!canonical.has(path)) canonical.set(path, await canonicalClaim(path))
-      claims.push({ ...claim, path, canonical: canonical.get(path) })
-    }
-    const workingDirectory = ctx.get('workingDirectory')
-    const sessions = ctx.get('sessions')
-    const sc = ctx.get('sessionController')
-    for (const session of (known ?? await summaries()).values()) {
-      const claim = { sessionId: String(session.sessionId) }
-      if (session.cwd !== undefined) await add(session.cwd, claim)
-      const projected = session.projections?.values?.workingDirectory
-      if (typeof projected === 'string') await add(projected, claim)
-      if (!workingDirectory) continue
-      const live = sessions?.get?.(session.sessionId)
-      if (live) {
-        await add(workingDirectory.get(live), claim)
-      } else if (projected === undefined || session.projections?.kind === 'cached') {
-        // A cold list hint may be partial. Read the authoritative projection
-        // before deciding whether a folder is unclaimed.
-        const exact = await sc.projections?.({ sessionId: session.sessionId }, new AbortController().signal)
-        const current = exact?.values?.workingDirectory
-        if (exact?.kind !== 'sequenced' || current === undefined) throw fail('OWNERSHIP_UNAVAILABLE', 'A session working directory cannot be verified')
-        if (current !== null) await add(current, claim)
+    if (wr === undefined) throw fail('HOST_UNAVAILABLE', 'The workspace registry is unavailable')
+    let lastError
+    for (let attempt = 0; attempt <= SETTLE_BACKOFF.length; attempt += 1) {
+      try {
+        await wr.delete(workspaceId)
+        return true
+      } catch (error) {
+        lastError = error
+        if (attempt < SETTLE_BACKOFF.length) await delay(SETTLE_BACKOFF[attempt])
       }
     }
-    for (const workspace of wr.list()) {
-      await add(String(workspace.path), { workspaceId: String(workspace.id), members: (workspace.sessionIds ?? []).map(String) })
-    }
-    return claims
-  }
-
-  function sharedFolder(record, claims, exceptSession = record.sessionId) {
-    return claims.some(claim => {
-      if (!inside(record.path, claim.path) && !inside(record.path, claim.canonical)) return false
-      if (claim.sessionId) return claim.sessionId !== exceptSession
-      return !(record.ownsWorkspace && claim.workspaceId === record.workspaceId && claim.canonical === record.path
-        && claim.members.every(id => id === exceptSession))
-    })
-  }
-
-  async function retireRegistration(record) {
-    const wr = ctx.get('workspaceRegistry')
-    if (!wr) throw fail('HOST_UNAVAILABLE', 'The workspace registry is unavailable')
-    if (record.ownsWorkspace && record.workspaceId && !record.settlePending) {
-      record = await saveRecord({ ...record, settlePending: true })
-    }
-    if (record.ownsWorkspace && record.workspaceId) {
-      for (let attempt = 0; attempt <= SETTLE_BACKOFF.length; attempt += 1) {
-        const workspace = wr.list().find(item => String(item.id) === record.workspaceId)
-        if (!workspace || workspace.path !== record.path) break
-        const expectedTitle = record.workspaceTitle ?? (String(record.locale).toLowerCase().startsWith('zh') ? '不指定工作区' : 'No workspace')
-        if (workspace.title !== expectedTitle) break
-        let claims
-        try { claims = await allClaims() } catch { throw fail('SETTLE_FAILED', 'Workspace ownership could not be verified') }
-        if (sharedFolder(record, claims)) break
-        if (disposed) throw fail('HOST_UNAVAILABLE', 'Cleanup will resume after reload')
-        try {
-          await wr.delete(record.workspaceId)
-          break
-        } catch {
-          if (attempt === SETTLE_BACKOFF.length) throw fail('SETTLE_FAILED', 'The temporary workspace could not be removed')
-          await delay(SETTLE_BACKOFF[attempt])
-        }
-      }
-    }
-    return saveRecord({ ...record, phase: 'settled', workspaceId: null, ownsWorkspace: false, requestId: null, receipts: [], settlePending: false })
-  }
-
-  async function moveFolder(record, { keepFolder = false, emptyOnly = false, orphan = false } = {}) {
-    const kept = reason => ({ trashed: false, kept: true, reason })
-    if (keepFolder) return kept('requested')
-    if (!orphan && !config.trashOnDelete) return kept('disabled')
-    const state = await folderState(record)
-    if (state === 'missing') return { trashed: false, alreadyGone: true }
-    if (state !== 'owned') return kept('unverified')
-    const idle = await waitForSessionIdle(ctx, record.sessionId, { timeoutMs: 0 })
-    if (!idle.idle || !idle.observed) return { ...kept('activity'), activityPending: true, activity: idle.activity }
-    let claims
-    try { claims = await allClaims() } catch { return kept('unverified') }
-    if (sharedFolder(record, claims, orphan ? null : record.sessionId)) return kept('shared')
-    if (disposed || await folderState(record) !== 'owned') return kept('unverified')
-    if (emptyOnly && !await isEmptyDir(record.path)) return kept('nonempty')
-    if (disposed) return kept('unverified')
-    try {
-      const method = await moveToTrash(record.path)
-      inventoryCache = undefined
-      return { trashed: true, method }
-    } catch (error) {
-      log.warn?.(`Trash move failed: ${messageOf(error)}`)
-      return { ...kept('trashFailed'), trashError: 'The system Trash could not complete the move' }
-    }
+    throw fail('SETTLE_FAILED', messageOf(lastError))
   }
 
   /**
@@ -840,8 +685,11 @@ export function apply(ctx, rawConfig, options = {}) {
    */
   async function settle(sessionId) {
     const entry = staged.get(sessionId)
-    if (!entry) return { settled: true, noop: true }
-    await retireRegistration(entry)
+    if (entry === undefined) return { settled: true, noop: true }
+    entry.attempts += 1
+    await deleteWorkspace(entry.workspaceId)
+    staged.delete(sessionId)
+    log.info?.(`settled ${sessionId}`)
     return { settled: true }
   }
 
@@ -852,82 +700,89 @@ export function apply(ctx, rawConfig, options = {}) {
    * @param options - `trash: false` keeps the folder.
    * @returns what happened.
    */
-  async function abandon(sessionId, options = {}) {
-    let entry = records.get(sessionId)
-    if (!entry || (!options.reclaim && entry.phase !== 'staged' && !entry.pendingAbandon)) return { abandoned: false, noop: true }
-    const summary = (await summaries()).get(sessionId)
-    if (!summary || summary.cwd !== entry.path) return { abandoned: false, reason: 'unverified' }
-    if (summary.blank !== true) {
-      const result = await settle(sessionId)
-      return { abandoned: false, settled: !result.noop }
+  async function abandon(sessionId, options = {}, preload) {
+    const entry = staged.get(sessionId)
+    if (entry === undefined) return { abandoned: false, noop: true }
+    let summary = preload?.summary
+    if (summary === undefined) {
+      const map = await summaries()
+      summary = map.get(sessionId)
+    }
+    if (summary !== undefined && summary.blank !== true) {
+      await settle(sessionId)
+      return { abandoned: false, settled: true }
     }
     const wr = ctx.get('workspaceRegistry')
-    const archived = wr?.archivedSessionIds?.map(String).includes(sessionId)
-    if (archived && !entry.pendingAbandon) {
-      await settle(sessionId)
-      return { abandoned: false, reason: 'archived' }
+    if (summary !== undefined && wr !== undefined) {
+      try {
+        await archiveSession(sessionId, { stopActivity: true })
+      } catch (error) {
+        entry.attempts += 1
+        throw error
+      }
     }
-    if (options.reclaim && !entry.pendingAbandon) {
-      const hours = config.autoReclaimHours || 24
-      const touched = Math.max(Number(summary.updatedAt) || 0, entry.touchedAt ?? entry.createdAt)
-      if (Date.now() - touched < hours * 3_600_000) return { abandoned: false, reason: 'recent' }
+    try {
+      await deleteWorkspace(entry.workspaceId)
+    } catch (error) {
+      // Keeping the entry is what makes the cleanup retryable: the next
+      // activation sweep sees a staged conversation whose registration is
+      // still there, instead of a sidebar group nothing can remove.
+      entry.attempts += 1
+      throw fail('SETTLE_FAILED', messageOf(error))
     }
-    const idle = await waitForSessionIdle(ctx, sessionId, { timeoutMs: 0 })
-    if (summary.running || !idle.idle || !idle.observed) return { abandoned: false, activityPending: true }
-
-    const keepFolder = options.trash === false || entry.keepFolder === true
-    entry = await saveRecord({ ...entry, pendingAbandon: true, keepFolder })
-    const current = (await summaries()).get(sessionId)
-    const cutoff = Date.now() - (config.autoReclaimHours || 24) * 3_600_000
-    if (disposed || !current || current.running || !current.blank || current.cwd !== entry.path
-      || (options.reclaim && !archived && Math.max(current.updatedAt || 0, entry.touchedAt) > cutoff)) {
-      await saveRecord({ ...entry, pendingAbandon: false })
-      return { abandoned: false }
+    staged.delete(sessionId)
+    let trashed = false
+    let trashError
+    if (options.trash !== false && config.trashOnDelete && await isEmptyDir(entry.path)) {
+      try {
+        await trashPath(entry.path)
+        trashed = true
+      } catch (error) {
+        trashError = messageOf(error)
+      }
     }
-    await archiveSession(sessionId)
-    entry = await retireRegistration(entry)
-    const outcome = await moveFolder(entry, { keepFolder, emptyOnly: true })
-    if (!outcome.trashError && !outcome.activityPending) await saveRecord({ ...entry, pendingAbandon: false })
-    return { abandoned: true, ...outcome }
+    inventoryCache = undefined
+    return { abandoned: true, trashed, ...(trashError === undefined ? {} : { trashError }) }
   }
 
   /**
-   * Check the folder, session and workspace before reusing a staged conversation.
+   * Find a still-blank staged conversation to reuse instead of creating another.
+   * @returns the newest blank entry, or undefined.
    */
-  async function eligibleBlank(record, known, wr, root) {
-    if (!record || record.root !== root || record.phase !== 'staged' || record.pendingAbandon || record.settlePending) return false
-    const summary = known.get(record.sessionId)
-    if (!summary || summary.blank !== true || summary.running || summary.cwd !== record.path) return false
-    if ((wr.archivedSessionIds ?? []).map(String).includes(record.sessionId)) return false
-    const workspace = wr.list().find(item => String(item.id) === record.workspaceId)
-    if (!workspace || workspace.path !== record.path || !(workspace.sessionIds ?? []).map(String).includes(record.sessionId)) return false
-    return await folderState(record) === 'owned'
-  }
-
-  async function prepare(requestId, locale) {
-    const root = await ensureRoot(config)
+  async function reusableEntry() {
+    if (!config.reuseBlank || staged.size === 0) return undefined
     const wr = ctx.get('workspaceRegistry')
-    if (!wr) throw fail('HOST_UNAVAILABLE', 'The workspace registry is unavailable')
-    const pending = [...records.values()].find(item => item.root === root && ['preparing', 'allocating'].includes(item.phase)
-      && (requestId ? item.requestId === requestId : !item.requestId))
-    if (pending) return finishPrepare(pending)
-    const known = await summaries()
-    const now = Date.now()
-    const stages = [...staged.values()].sort((a, b) => b.touchedAt - a.touchedAt)
-    // A receipt belongs to its live stage. Old records may retain the original
-    // allocation requestId even when a previous release pruned its receipt.
-    const priorRequest = requestId && stages.find(item => item.requestId === requestId || item.receipts.some(receipt => receipt.id === requestId))
-    const ordered = priorRequest ? [priorRequest, ...stages.filter(item => item !== priorRequest)] : stages
-    for (const item of ordered) {
-      const prior = requestId && (item.receipts.find(receipt => receipt.id === requestId)
-        ?? (item.requestId === requestId ? { id: requestId, reused: false } : null))
-      if (!prior && !config.reuseBlank) continue
-      if (!await eligibleBlank(item, known, wr, root)) continue
-      const receipts = requestId && !prior ? [...item.receipts, { id: requestId, reused: true }] : item.receipts
-      await saveRecord({ ...item, receipts, touchedAt: now })
-      return { sessionId: item.sessionId, workspaceId: item.workspaceId, path: item.path, reused: prior ? prior.reused : true }
+    if (wr === undefined) return undefined
+    const archived = new Set((wr.archivedSessionIds ?? []).map(String))
+    const map = await summaries()
+    let root
+    try {
+      root = await ensureRoot(config)
+    } catch {
+      return undefined
     }
-    return createScratch(root, locale, requestId)
+    const candidates = []
+    for (const [sessionId, entry] of staged) {
+      if (archived.has(String(sessionId))) continue
+      const summary = map.get(String(sessionId))
+      // DSH's own reuse rule excludes archived conversations; a running one or
+      // one whose folder is gone must not be handed back as a fresh start.
+      if (summary === undefined || summary.blank !== true || summary.running === true) continue
+      if (typeof summary.cwd !== 'string' || summary.cwd !== join(root, String(sessionId))) continue
+      try {
+        const info = await lstat(summary.cwd)
+        if (info.isSymbolicLink() || !info.isDirectory()) continue
+      } catch {
+        continue
+      }
+      candidates.push([sessionId, entry])
+    }
+    if (candidates.length === 0) return undefined
+    candidates.sort((a, b) => b[1].createdAt - a[1].createdAt)
+    const [sessionId, entry] = candidates[0]
+    // Reopening counts as using it: restart the reclaim clock for this run.
+    entry.createdAt = Date.now()
+    return { sessionId, workspaceId: entry.workspaceId, path: entry.path }
   }
 
   /**
@@ -936,81 +791,50 @@ export function apply(ctx, rawConfig, options = {}) {
    * @param locale - the requesting UI locale, for the workspace title.
    * @returns the created identities.
    */
-  async function createScratch(root, locale, requestId) {
-    const sessionId = `session-${randomUUID()}`
-    const now = Date.now()
-    const entry = await saveRecord({
-      sessionId, root, path: join(root, sessionId), phase: 'allocating', locale, requestId,
-      workspaceId: null, ownsWorkspace: false, identity: null, receipts: [], createdAt: now, touchedAt: now,
-    })
-    return finishPrepare(entry)
-  }
-
-  async function finishPrepare(entry) {
+  async function createScratch(locale) {
     const sc = ctx.get('sessionController')
     const wr = ctx.get('workspaceRegistry')
-    if (!sc || !wr || disposed) throw fail('HOST_UNAVAILABLE', 'Session or workspace service unavailable')
-    const { sessionId, path } = entry
-    if (entry.phase === 'allocating') {
-      // Record a private sibling directory's identity before publishing it as
-      // the Session cwd. Both sides of the rename remain recognizable on restart.
-      if (!entry.allocation) entry = await saveRecord({ ...entry, allocation: `.autospace-${randomUUID()}` })
-      const temporary = join(entry.root, entry.allocation)
-      if (!entry.identity) {
-        try {
-          await mkdir(temporary, { mode: 0o700 })
-        } catch (error) {
-          if (error?.code !== 'EEXIST') throw fail('ROOT_UNWRITABLE', 'The reserved folder could not be created')
-        }
-        const identity = await directoryIdentity(temporary)
-        if (!identity || !await isEmptyDir(temporary)) throw fail('PREPARE_PENDING', 'The reserved folder cannot be verified')
-        entry = await saveRecord({ ...entry, identity })
-      }
-      const state = await folderState(entry)
-      if (state === 'missing' && await directoryIdentity(temporary) === entry.identity) {
-        await rename(temporary, path)
-      }
-      if (await folderState(entry) !== 'owned') throw fail('PREPARE_PENDING', 'The reserved folder cannot be verified')
-      entry = await saveRecord({ ...entry, allocation: null, phase: 'preparing' })
-    }
-    if (await folderState(entry) !== 'owned') throw fail('PREPARE_PENDING', 'The reserved folder cannot be verified')
-    let workspace = wr.list().find(item => item.path === path)
-    if (!workspace || String(workspace.id) !== entry.workspaceId) {
-      // A registration already present after a crash has no verified creation ID.
-      // It can host this Session but is never removed by the plugin.
-      const title = String(entry.locale).toLowerCase().startsWith('zh') ? '不指定工作区' : 'No workspace'
-      const absent = !workspace
-      if (absent) workspace = await wr.create(path, title)
-      const ownsWorkspace = absent && workspace.title === title
-      entry = await saveRecord({ ...entry, workspaceId: String(workspace.id), workspaceTitle: title, ownsWorkspace })
-    }
-    let summary = (await summaries()).get(sessionId)
-    if (!summary) {
+    if (sc === undefined || wr === undefined) throw fail('HOST_UNAVAILABLE', 'Session or workspace service unavailable')
+    const root = await ensureRoot(config)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const sessionId = `session-${randomUUID()}`
+      const path = join(root, sessionId)
       try {
-        const created = await sc.create({ sessionId, workspaceId: workspace.id })
-        if (String(created.sessionId) !== sessionId) throw fail('SESSION_CONFLICT', 'The requested session identity was unavailable')
+        await mkdir(path, { mode: 0o700 })
       } catch (error) {
-        if (error?.code === 'SESSION_CONFLICT') throw error
-        summary = (await summaries()).get(sessionId)
-        if (!summary) throw fail('PREPARE_PENDING', 'Preparation is incomplete. Retry to resume this conversation')
+        if (error?.code === 'EEXIST' && attempt === 0) continue
+        throw fail('ROOT_UNWRITABLE', messageOf(error))
       }
-      summary ??= (await summaries()).get(sessionId)
-    }
-    if (!summary || summary.cwd !== path) throw fail('SESSION_CONFLICT', 'The session working directory could not be verified')
-    if (summary.blank !== true || summary.running || (wr.archivedSessionIds ?? []).map(String).includes(sessionId)) {
-      await retireRegistration(entry)
-      throw fail('SESSION_CONFLICT', 'This conversation is no longer available as a blank session')
-    }
-    if (!(workspace.sessionIds ?? []).map(String).includes(sessionId)) {
+      let workspace
       try {
-        await workspace.attachSession(sessionId)
-      } catch {
-        throw fail('PREPARE_PENDING', 'The conversation exists and is waiting for workspace attachment')
+        const title = String(locale).toLowerCase().startsWith('zh') ? '不指定工作区' : 'No workspace'
+        workspace = await wr.create(path, title)
+        const created = await sc.create({ sessionId, workspaceId: workspace.id })
+        const settledId = String(created.sessionId)
+        // The folder is named after the requested id; a service that mints a
+        // different one would leave that folder unaddressable, so refuse here
+        // and let the retry allocate a fresh pair instead.
+        if (settledId !== sessionId) {
+          await archiveSession(settledId, { stopActivity: true }).catch(() => {})
+          throw fail('SESSION_CONFLICT', 'The Session service did not accept the requested id')
+        }
+        staged.set(settledId, {
+          workspaceId: String(workspace.id),
+          path,
+          createdAt: Date.now(),
+          locale: String(locale),
+          attempts: 0,
+        })
+        inventoryCache = undefined
+        return { sessionId: settledId, workspaceId: String(workspace.id), path, reused: false }
+      } catch (error) {
+        if (workspace !== undefined) await wr.delete(workspace.id).catch(() => {})
+        await removeIfEmpty(path)
+        if (attempt === 0) continue
+        throw fail('WORKSPACE_CREATE_FAILED', messageOf(error))
       }
     }
-    const receipts = entry.requestId ? [{ id: entry.requestId, reused: false }] : []
-    await saveRecord({ ...entry, phase: 'staged', receipts })
-    return { sessionId, workspaceId: String(workspace.id), path, reused: false }
+    throw fail('SESSION_CONFLICT', 'Could not allocate a fresh session id')
   }
 
   /**
@@ -1019,114 +843,142 @@ export function apply(ctx, rawConfig, options = {}) {
    */
   async function sweep() {
     const wr = ctx.get('workspaceRegistry')
-    if (!wr || !ctx.get('sessionController')) return
-    const root = await ensureRoot(config)
-    const report = { at: Date.now(), settled: 0, abandoned: 0, kept: 0, pending: 0 }
-    for (const item of [...records.values()]) {
-      if (disposed) break
-      if (item.phase === 'settled' && !item.pendingAbandon) continue
+    const sc = ctx.get('sessionController')
+    if (wr === undefined || sc === undefined) return
+    let root
+    try {
+      root = await ensureRoot(config)
+    } catch (error) {
+      log.warn?.(`sweep skipped: ${messageOf(error)}`)
+      return
+    }
+    for (const workspace of [...wr.list()]) {
+      let path
       try {
-        if (item.root !== root) {
-          // Retire only the old registration. Keep the conversation and its original cwd.
-          await retireRegistration({ ...item, pendingAbandon: false, keepFolder: true })
-          report.settled += 1
-          continue
-        }
-        if (item.phase === 'allocating' || item.phase === 'preparing') {
-          await finishPrepare(item)
-          report.kept += 1
-          continue
-        }
-        const summary = (await summaries()).get(item.sessionId)
-        if (item.pendingAbandon) {
-          const result = await abandon(item.sessionId, { reclaim: true })
-          if (result.abandoned && !result.trashError && !result.activityPending) report.abandoned += 1
-          else report.pending += 1
-        } else if (!await eligibleBlank(item, new Map([[item.sessionId, summary]]), wr, root)) {
-          await retireRegistration(item)
-          report.settled += 1
-        } else if (config.autoReclaimHours && Date.now() - Math.max(item.touchedAt, summary.updatedAt) >= config.autoReclaimHours * 3_600_000) {
-          const result = await abandon(item.sessionId, { reclaim: true })
-          if (result.abandoned && !result.trashError && !result.activityPending) report.abandoned += 1
-          else report.kept += 1
-        } else {
-          report.kept += 1
-        }
-      } catch (error) {
-        report.pending += 1
-        log.warn?.(`recovery pending for ${item.sessionId}: ${messageOf(error)}`)
+        path = String(workspace.path)
+      } catch {
+        continue
+      }
+      if (!isScratchPath(path, root)) continue
+      const title = String(workspace.title ?? '')
+      if (!SCRATCH_TITLES.includes(title)) continue
+      const sessionIds = (workspace.sessionIds ?? []).map(String)
+      if (sessionIds.length === 0) {
+        await wr.delete(workspace.id).catch(() => {})
+        continue
+      }
+      for (const sessionId of sessionIds) {
+        if (staged.has(sessionId)) continue
+        staged.set(sessionId, {
+          workspaceId: String(workspace.id),
+          path,
+          createdAt: Date.parse(String(workspace.createdAt)) || Date.now(),
+          locale: '',
+          attempts: 0,
+        })
       }
     }
+    let map
+    try {
+      map = await summaries()
+    } catch (error) {
+      log.warn?.(`sweep could not read sessions: ${messageOf(error)}`)
+      return
+    }
+    const cutoff = config.autoReclaimHours > 0 ? Date.now() - config.autoReclaimHours * 3_600_000 : -Infinity
+    const report = { at: Date.now(), settled: 0, abandoned: 0, kept: 0 }
+    for (const [sessionId, entry] of [...staged.entries()]) {
+      // A conversation prepared while this sweep was reading the session list
+      // is not a leftover; leave it to its own settle/abandon channels.
+      if (Date.now() - entry.createdAt < SWEEP_GRACE_MS) {
+        report.kept += 1
+        continue
+      }
+      const summary = map.get(sessionId)
+      if (summary === undefined || summary.blank !== true) {
+        try {
+          await settle(sessionId)
+          report.settled += 1
+        } catch (error) {
+          log.warn?.(`sweep settle failed for ${sessionId}: ${messageOf(error)}`)
+        }
+        continue
+      }
+      // Reusing a blank conversation restarts the entry clock; a session's own
+      // updatedAt can be older than that, so take the later of the two.
+      const touchedAt = Math.max(Number(summary.updatedAt) || 0, entry.createdAt)
+      if (config.autoReclaimHours > 0 && touchedAt < cutoff) {
+        try {
+          await abandon(sessionId)
+          report.abandoned += 1
+        } catch (error) {
+          log.warn?.(`sweep abandon failed for ${sessionId}: ${messageOf(error)}`)
+        }
+        continue
+      }
+      report.kept += 1
+    }
     sweepReport = report
+    if (report.settled + report.abandoned > 0) {
+      inventoryCache = undefined
+      log.info?.(`sweep: settled ${report.settled}, reclaimed ${report.abandoned}, kept ${report.kept}`)
+    }
   }
 
   /**
    * Read the folder facts for every scratch directory under the root.
-   * Capture identities alongside the response so a later size scan can detect replacement.
+   * @returns per-folder sizes and the orphan list.
    */
-  async function inventoryFacts(fresh) {
+  async function inventory(fresh = false) {
+    const sc = ctx.get('sessionController')
+    if (sc === undefined) throw fail('HOST_UNAVAILABLE', 'The session controller is unavailable')
     const root = await ensureRoot(config)
-    if (!fresh && inventoryCache?.root === root && Date.now() - inventoryCache.at < INVENTORY_TTL_MS) return inventoryCache
-    const known = await summaries()
-    const managedSessionIds = [...known.values()]
-      .filter(item => SESSION_ID_PATTERN.test(String(item.sessionId)) && item.cwd === join(root, String(item.sessionId)))
-      .map(item => String(item.sessionId))
-    const folders = []
-    const identities = new Map()
-    const listed = new Set()
-    const orphans = []
-    let claims
-    for (const dirent of await readdir(root, { withFileTypes: true })) {
-      const id = dirent.name
-      if (!SESSION_ID_PATTERN.test(id)) continue
-      const path = join(root, id)
-      const item = records.get(id)
-      let info
-      try { info = await lstat(path, { bigint: true }) } catch { continue }
-      const exists = info.isDirectory() && !info.isSymbolicLink()
-      const mtimeMs = Number(info.mtimeMs)
-      if (exists && info.ino !== 0n) identities.set(id, `${info.dev}:${info.ino}`)
-      const owned = !!(item?.root === root && item.identity && identities.get(id) === item.identity)
-      folders.push({ id, exists, owned, mtimeMs })
-      listed.add(id)
-      if (!owned || item.phase !== 'settled' || item.keepFolder || known.has(id) || Date.now() - mtimeMs < ORPHAN_GRACE_MS) continue
-      if (claims === undefined) {
-        try { claims = await allClaims(known) } catch { claims = null }
-      }
-      if (claims && !sharedFolder(item, claims, null)) orphans.push(id)
+    if (!fresh && inventoryCache !== undefined && inventoryCache.root === root && Date.now() - inventoryCache.at < INVENTORY_TTL_MS) {
+      return inventoryCache.value
     }
-    for (const id of managedSessionIds) {
-      if (!listed.has(id)) folders.push({ id, exists: false, owned: false, mtimeMs: 0 })
+    let dirents
+    try {
+      dirents = await readdir(root, { withFileTypes: true })
+    } catch (error) {
+      throw fail('ROOT_INVALID', messageOf(error))
+    }
+    const folders = []
+    for (const dirent of dirents) {
+      if (!SESSION_ID_PATTERN.test(dirent.name)) continue
+      const path = join(root, dirent.name)
+      let info
+      try {
+        info = await lstat(path)
+      } catch {
+        continue
+      }
+      if (info.isSymbolicLink() || !info.isDirectory()) {
+        folders.push({ id: dirent.name, exists: false, bytes: 0, files: 0, mtimeMs: 0 })
+        continue
+      }
+      const size = await measure(path)
+      folders.push({ id: dirent.name, exists: true, bytes: size.bytes, files: size.files, mtimeMs: info.mtimeMs })
+    }
+    const known = await summaries()
+    const listed = new Set(folders.map(folder => folder.id))
+    // A deleted folder leaves no entry in readdir; the conversations that lost
+    // theirs still need a row, or the missing-folder filter could never match.
+    for (const summary of known.values()) {
+      const cwd = typeof summary.cwd === 'string' ? summary.cwd : ''
+      // A conversation left in an earlier working path is not a missing folder
+      // of this one: its directory still exists, just elsewhere, and rebuilding
+      // it here would create a folder its immutable cwd can never use.
+      if (cwd === '' || dirname(cwd) !== root) continue
+      const id = basename(cwd)
+      if (!SESSION_ID_PATTERN.test(id) || listed.has(id)) continue
+      folders.push({ id, exists: false, bytes: 0, files: 0, mtimeMs: 0 })
+      listed.add(id)
     }
     folders.sort((left, right) => left.id.localeCompare(right.id))
-    const value = { root, sizes: false, folders, orphans, managedSessionIds }
-    inventoryCache = { at: Date.now(), root, identities, value }
-    return inventoryCache
-  }
-
-  async function inventory(request) {
-    const { value, identities } = await serial(() => inventoryFacts(request.fresh === true))
-    if (request.sizes !== true) return value
-    // This snapshot belongs to this response. A slow walk must neither hold the
-    // mutation queue nor overwrite newer cached facts after a root or session change.
-    const folders = []
-    for (const folder of value.folders) {
-      if (disposed) throw fail('HOST_UNAVAILABLE', 'The plugin is reloading')
-      const expected = identities.get(folder.id)
-      if (!expected) { folders.push(folder); continue }
-      const path = join(value.root, folder.id)
-      let measured
-      try {
-        if (await directoryIdentity(path) === expected) {
-          const size = await measure(path)
-          if (await directoryIdentity(path) === expected) measured = size
-        }
-      } catch {
-        // The directory was moved or became inaccessible during the scan.
-      }
-      folders.push({ ...folder, ...(measured ?? { complete: false }) })
-    }
-    return { ...value, sizes: true, folders }
+    const orphans = folders.filter(folder => folder.exists !== false && !known.has(folder.id)).map(folder => folder.id)
+    const value = { root, folders, orphans }
+    inventoryCache = { at: Date.now(), root, value }
+    return value
   }
 
   /**
@@ -1153,47 +1005,68 @@ export function apply(ctx, rawConfig, options = {}) {
   }
 
   /**
-   * Archive the session with the confirmed stop and keep-folder choices.
-   * Report the folder outcome separately so callers can retry a failed move.
+   * Delete one scratch conversation: archive it (stopping a running turn is
+   * refused here — the browser asks first), drop any temporary registration,
+   * then move the folder to the system Trash. With the `trashOnDelete` switch
+   * off the folder stays, and the conversation is only archived.
+   * @param sessionId - session id whose folder is deleted.
+   * @returns what happened, including a Trash failure the browser reports.
    */
   async function deleteScratch(sessionId, options = {}) {
-    const { summary, root, path } = await scratchSession(sessionId)
-    let entry = records.get(sessionId)
-    if (entry?.root !== root) entry = undefined
-    // Record an explicit retention choice even when archive admission requires a retry.
-    if (entry && typeof options.keepFolder === 'boolean' && options.keepFolder !== entry.keepFolder) {
-      entry = await saveRecord({ ...entry, keepFolder: options.keepFolder })
+    const { summary, path } = await scratchSession(sessionId)
+    if (summary.running === true && options.stop !== true) {
+      throw fail('SESSION_RUNNING', 'This conversation is still running')
     }
-    if (summary.running === true && !options.stop) throw fail('SESSION_RUNNING', 'This conversation is still running')
-    if (!options.stop && config.trashOnDelete && !options.keepFolder && !entry?.keepFolder && entry) {
-      const preflight = await waitForSessionIdle(ctx, sessionId, { timeoutMs: 0 })
-      if (!preflight.observed) throw fail('ACTIVITY_UNKNOWN', 'Activity could not be verified. The folder has been kept')
-      if (!preflight.idle) {
-        const refusal = fail('SESSION_RUNNING', 'This conversation still has running work')
-        refusal.activity = preflight.activity
-        throw refusal
-      }
-    }
+    // Without confirmation the registry performs the authoritative activity
+    // check (turn, job, subagent, and schedule). Passing stopActivity here just
+    // because the main Agent looks idle would silently kill hidden work.
     await archiveSession(sessionId, { stopActivity: options.stop === true })
+    const archived = true
     inventoryCache = undefined
-    if (entry && (entry.workspaceId || entry.receipts.length)) entry = await retireRegistration(entry)
-    const keepFolder = options.keepFolder === true || entry?.keepFolder === true
-    if (keepFolder) return { archived: true, kept: true, trashed: false, reason: 'requested' }
-    const idle = await waitForSessionIdle(ctx, sessionId, { timeoutMs: options.stop ? ARCHIVE_SETTLE_TIMEOUT_MS : 0 })
-    if (!idle.idle || !idle.observed) {
-      if (!options.stop && idle.observed && idle.activity.length) {
+
+    // Archive admission and the durable write are not an activity barrier,
+    // and an already-archived id is a no-op before DSH rechecks activity. Always
+    // observe the providers before removing the cwd. A confirmed stop gets a
+    // bounded settlement wait; an unconfirmed delete fails safe immediately.
+    const settled = await waitForSessionIdle(ctx, sessionId, {
+      timeoutMs: options.stop === true ? ARCHIVE_SETTLE_TIMEOUT_MS : 0,
+    })
+    if (!settled.idle) {
+      if (options.stop !== true) {
         const refusal = fail('SESSION_RUNNING', 'This conversation still has running work')
-        refusal.activity = idle.activity
+        refusal.activity = settled.activity
         throw refusal
       }
-      return { archived: true, trashed: false, kept: true, activityPending: true, activity: idle.activity, path }
+      return { archived, trashed: false, activityPending: true, activity: settled.activity, path }
     }
-    try { await lstat(path) } catch (error) {
-      if (error?.code === 'ENOENT') return { archived: true, trashed: false, alreadyGone: true }
-      throw error
+
+    const entry = staged.get(sessionId)
+    if (entry !== undefined) {
+      // Keep the staged record when cleanup fails. It is the retry handle for
+      // both this route and the activation sweep; dropping it can strand a
+      // temporary Workspace registration in the sidebar.
+      await deleteWorkspace(entry.workspaceId)
+      staged.delete(sessionId)
     }
-    const result = await moveFolder(entry, { keepFolder })
-    return { archived: true, ...result, ...(result.trashError ? { path } : {}) }
+    // A retry after the folder already moved must reach the same end state,
+    // not fail with FOLDER_MISSING.
+    let info
+    try {
+      info = await lstat(path)
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw fail('FOLDER_MISSING', messageOf(error))
+      return { archived, trashed: false, alreadyGone: true }
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw fail('SYMLINK_REJECTED', 'The path is not a folder')
+    }
+    if (!config.trashOnDelete) return { archived, trashed: false, kept: true }
+    try {
+      const method = await trashPath(path)
+      return { archived, trashed: true, method }
+    } catch (error) {
+      return { archived, trashed: false, trashError: messageOf(error), path }
+    }
   }
 
   /**
@@ -1206,13 +1079,70 @@ export function apply(ctx, rawConfig, options = {}) {
   async function probePath(request) {
     const raw = String(request.path ?? '').trim()
     if (raw === '') return { path: '', exists: false, writable: false, projectRoot: null }
-    const { path, exists, writable, projectBase } = await inspectRoot(configuredRoot({ workspaceRoot: raw }))
-    return { path, exists, writable, projectRoot: projectBase === null ? null : await detectProjectRoot(projectBase) }
+    const target = raw.startsWith('~/') ? join(homedir(), raw.slice(2)) : raw
+    if (!isAbsolute(target) || target.includes('\0')) throw fail('ROOT_INVALID', 'The working path must be absolute')
+    let resolved = target
+    let exists = false
+    try {
+      const info = await lstat(target)
+      exists = info.isDirectory()
+      if (exists) resolved = await realpath(target)
+    } catch {
+      // Missing: writability is decided by the nearest existing ancestor.
+    }
+    let writable = false
+    let nearestExisting = null
+    if (exists) {
+      // An existing directory is judged on its own permissions: a writable
+      // parent does not make it writable.
+      nearestExisting = resolved
+      try {
+        await access(resolved, FS_CONSTANTS.W_OK | FS_CONSTANTS.X_OK)
+        writable = true
+      } catch {
+        writable = false
+      }
+    } else {
+      // A missing path is judged by its nearest existing ancestor, which must
+      // itself be a directory.
+      let ancestor = dirname(resolved)
+      for (let depth = 0; depth < 40; depth += 1) {
+        let info
+        try {
+          info = await lstat(ancestor)
+        } catch {
+          info = undefined
+        }
+        if (info !== undefined) {
+          nearestExisting = ancestor
+          if (!info.isDirectory()) break
+          try {
+            await access(ancestor, FS_CONSTANTS.W_OK | FS_CONSTANTS.X_OK)
+            writable = true
+          } catch {
+            writable = false
+          }
+          break
+        }
+        const parent = dirname(ancestor)
+        if (parent === ancestor) break
+        ancestor = parent
+      }
+    }
+    // A path that does not exist yet inherits whatever project holds the
+    // nearest existing ancestor, so the warning is accurate before saving.
+    const projectBase = exists ? resolved : nearestExisting
+    return {
+      path: resolved,
+      exists,
+      writable,
+      projectRoot: projectBase === null ? null : await detectProjectRoot(projectBase),
+    }
   }
 
   /**
    * Run one management operation on a session.
-   * @param request - `{sessionId, op, title?, stop?}`.
+   * @param request - `{sessionId, op, title?}`.
    * @returns acknowledgement.
    */
   async function sessionOperation(request) {
@@ -1244,7 +1174,6 @@ export function apply(ctx, rawConfig, options = {}) {
           throw fail('SESSION_RUNNING', 'This conversation is still running')
         }
         await archiveSession(sessionId, { stopActivity: request.stop === true })
-        await settle(sessionId)
         return { ok: true }
       }
       case 'unarchive':
@@ -1256,66 +1185,147 @@ export function apply(ctx, rawConfig, options = {}) {
   }
 
   /**
-   * Apply `{op, ids, keepFolder?}` to the selected sessions or folders.
-   * Return changed, skipped and partially completed IDs, with failure details.
+   * Execute one maintenance action over an explicit id list.
+   * @param request - `{op, ids}`.
+   * @returns what changed and what was skipped.
    */
   async function maintenance(request) {
     const op = String(request.op ?? '')
-    if (!['reclaimBlank', 'orphans', 'rebuildMissing'].includes(op)) throw fail('BAD_OP', 'Unknown maintenance operation')
-    const raw = Array.isArray(request.ids) ? [...new Set(request.ids.map(String))] : []
-    const changed = [], partial = [], details = [], skipped = raw.slice(100)
-    const root = await ensureRoot(config)
-    for (const id of raw.slice(0, 100)) {
-      if (!SESSION_ID_PATTERN.test(id)) { skipped.push(id); continue }
-      let item = records.get(id)
-      if (item?.root !== root) item = undefined
-      try {
-        if (disposed) throw fail('HOST_UNAVAILABLE', 'Maintenance will resume after reload')
-        if (op === 'reclaimBlank') {
-          if (!item) { skipped.push(id); continue }
-          const result = await abandon(id, { reclaim: true, trash: request.keepFolder !== true })
-          if (result.trashError || result.activityPending && result.abandoned) {
-            partial.push(id); details.push({ id, ...result })
-          } else if (result.abandoned || result.settled) {
-            changed.push(id)
-          } else { skipped.push(id) }
-          continue
-        }
-        if (op === 'orphans') {
-          if (!item || item.phase !== 'settled' || item.keepFolder || request.keepFolder === true || await folderState(item) !== 'owned') {
-            skipped.push(id); continue
+    const raw = Array.isArray(request.ids) ? request.ids.map(String) : []
+    const ids = raw.slice(0, 100)
+    // Everything the request named but cannot act on is reported, never
+    // silently dropped.
+    const changed = []
+    const skipped = raw.slice(100)
+    if (op === 'reclaimBlank') {
+      // One list read for the whole batch: reclaim can address up to 100
+      // conversations, and each one must still be validated against this root.
+      const root = await ensureRoot(config)
+      const known = await summaries()
+      for (const sessionId of ids) {
+        try {
+          const preload = {
+            summary: assertScratch(known.get(sessionId), root, sessionId),
+            root,
+            path: join(root, sessionId),
           }
-          const known = await summaries()
-          const info = await lstat(item.path)
-          if (known.has(id) || Date.now() - info.mtimeMs < ORPHAN_GRACE_MS || sharedFolder(item, await allClaims(known), null)) {
-            skipped.push(id); continue
-          }
-          const result = await moveFolder(item, { orphan: true })
-          if (result.trashed) changed.push(id)
-          else if (result.trashError) { partial.push(id); details.push({ id, ...result }) }
-          else skipped.push(id)
-          continue
+          const result = staged.has(sessionId)
+            ? await abandon(sessionId, {}, preload)
+            : await abandonDetached(sessionId, preload)
+          if (result.abandoned || result.settled) changed.push(sessionId)
+          else skipped.push(sessionId)
+        } catch (error) {
+          log.warn?.(`reclaim failed for ${sessionId}: ${messageOf(error)}`)
+          skipped.push(sessionId)
         }
-        const summary = (await summaries()).get(id)
-        const path = join(root, id)
-        if (!summary || summary.cwd !== path) { skipped.push(id); continue }
-        try { await mkdir(path, { mode: 0o700 }) } catch (error) {
-          if (error?.code !== 'EEXIST') throw error
-          skipped.push(id); continue
-        }
-        if (item) await saveRecord({ ...item, identity: await directoryIdentity(path) })
-        changed.push(id)
-      } catch (error) {
-        partial.push(id)
-        details.push({ id, ...publicError(error, 'MAINTENANCE_FAILED') })
-        log.warn?.(`maintenance pending for ${id}: ${messageOf(error)}`)
       }
+      inventoryCache = undefined
+      return { changed, skipped }
     }
-    inventoryCache = undefined
-    return { changed, skipped, partial, details }
+    if (op === 'orphans') {
+      // Re-read the session list immediately before deleting: a folder that
+      // gained a conversation since the inventory was cached is not an orphan.
+      const known = await summaries()
+      for (const sessionId of ids) {
+        if (!SESSION_ID_PATTERN.test(sessionId)) {
+          skipped.push(sessionId)
+          continue
+        }
+        if (known.has(sessionId)) {
+          skipped.push(sessionId)
+          continue
+        }
+        try {
+          const path = await scratchPath(sessionId)
+          const info = await lstat(path)
+          if (Date.now() - Number(info.mtimeMs) < ORPHAN_GRACE_MS) {
+            skipped.push(sessionId)
+            continue
+          }
+          try {
+            await trashPath(path)
+          } catch (error) {
+            // No Trash mechanism: an empty orphan may still be removed cleanly.
+            if (!await removeIfEmpty(path)) throw error
+          }
+          changed.push(sessionId)
+        } catch (error) {
+          log.warn?.(`orphan cleanup failed for ${sessionId}: ${messageOf(error)}`)
+          skipped.push(sessionId)
+        }
+      }
+      inventoryCache = undefined
+      return { changed, skipped }
+    }
+    if (op === 'rebuildMissing') {
+      const root = await ensureRoot(config)
+      const known = await summaries()
+      for (const sessionId of ids) {
+        if (!SESSION_ID_PATTERN.test(sessionId)) {
+          skipped.push(sessionId)
+          continue
+        }
+        // Only rebuild the folder of a known conversation whose immutable cwd
+        // is exactly this path; anything else would create a folder nobody uses.
+        const summary = known.get(sessionId)
+        if (summary === undefined || summary.cwd !== join(root, sessionId)) {
+          skipped.push(sessionId)
+          continue
+        }
+        const path = join(root, sessionId)
+        try {
+          const info = await lstat(path)
+          if (info.isDirectory()) {
+            skipped.push(sessionId)
+            continue
+          }
+          throw fail('SYMLINK_REJECTED', 'The path is not a folder')
+        } catch (error) {
+          if (error?.code !== 'ENOENT') {
+            skipped.push(sessionId)
+            continue
+          }
+        }
+        try {
+          await mkdir(path, { mode: 0o700 })
+          changed.push(sessionId)
+        } catch (mkdirError) {
+          log.warn?.(`rebuild failed for ${sessionId}: ${messageOf(mkdirError)}`)
+          skipped.push(sessionId)
+        }
+      }
+      inventoryCache = undefined
+      return { changed, skipped }
+    }
+    throw fail('BAD_OP', `unknown maintenance operation: ${op}`)
   }
 
-
+  /**
+   * Archive and clean one blank scratch session that has no staged entry left
+   * (for example after a crash): remove any matching registration, archive it,
+   * and reclaim an empty folder.
+   * @param sessionId - session id.
+   * @returns what happened.
+   */
+  async function abandonDetached(sessionId, preload) {
+    const { summary, root, path } = preload ?? await scratchSession(sessionId)
+    if (summary.blank !== true) return { abandoned: false }
+    const wr = ctx.get('workspaceRegistry')
+    if (wr === undefined) throw fail('HOST_UNAVAILABLE', 'The workspace registry is unavailable')
+    await archiveSession(sessionId, { stopActivity: true })
+    for (const workspace of [...wr.list()]) {
+      if (!isScratchPath(String(workspace.path), root)) continue
+      if (!(workspace.sessionIds ?? []).map(String).includes(sessionId)) continue
+      await wr.delete(workspace.id).catch(() => {})
+    }
+    if (config.trashOnDelete && await isEmptyDir(path)) {
+      await trashPath(path).catch((error) => {
+        log.warn?.(`trash failed for ${sessionId}: ${messageOf(error)}`)
+      })
+    }
+    inventoryCache = undefined
+    return { abandoned: true }
+  }
 
   /**
    * Write one config patch through the config editor.
@@ -1328,11 +1338,11 @@ export function apply(ctx, rawConfig, options = {}) {
     const entry = ctx.fiber?.entry
     if (editor === undefined || entry === undefined) throw fail('CONFIG_UNAVAILABLE', 'Configuration cannot be saved in this profile')
     const merged = { ...config, ...patch }
-    if (patch.workspaceRoot !== undefined) await ensureRoot(merged)
+    if (patch.workspaceRoot !== undefined) await ensureRoot({ ...config, ...patch })
     try {
       await editor.edit(entry, current => ({ ...current, ...patch }))
     } catch (error) {
-      throw fail('CONFIG_WRITE_FAILED', 'The host could not save the configuration')
+      throw fail('CONFIG_WRITE_FAILED', messageOf(error))
     }
     inventoryCache = undefined
     return { config: merged }
@@ -1351,7 +1361,7 @@ export function apply(ctx, rawConfig, options = {}) {
       root = await ensureRoot(config)
     } catch (error) {
       root = configuredRoot(config)
-      rootError = publicError(error, 'ROOT_INVALID')
+      rootError = { code: String(error?.code ?? 'ROOT_INVALID'), message: messageOf(error) }
     }
     return {
       root,
@@ -1377,7 +1387,7 @@ export function apply(ctx, rawConfig, options = {}) {
         path: entry.path,
         createdAt: entry.createdAt,
       })),
-      pendingSettles: [...records.values()].filter(entry => entry.pendingAbandon || entry.settlePending || ['allocating', 'preparing'].includes(entry.phase)).length,
+      pendingSettles: [...staged.values()].filter(entry => entry.attempts > 0).length,
       lastSweep: sweepReport,
       lastPick,
       version: detectVersion(),
@@ -1386,40 +1396,63 @@ export function apply(ctx, rawConfig, options = {}) {
 
   /** Route table: every entry is a POST that answers `{ok, value}` or `{ok: false, code, message}`. */
   const routeTable = [
-    { path: '/status', run: async () => serial(status) },
+    { path: '/status', run: async () => status() },
     { path: '/config', run: async (body) => writeConfig(body) },
-    { path: '/memory', run: async body => serial(() => rememberPick(String(body.kind ?? ''))) },
+    { path: '/memory', run: async (body) => rememberPick(String(body.kind ?? '')) },
     {
       path: '/prepare',
       run: async (body) => {
         const requestId = typeof body.requestId === 'string' ? body.requestId.slice(0, 120) : ''
-        if (requestId && inflightPrepares.has(requestId)) return inflightPrepares.get(requestId)
+        if (requestId !== '') {
+          // A double click sends both requests before either finishes; sharing
+          // the in-flight promise keeps one requestId on one conversation.
+          const inflight = inflightPrepares.get(requestId)
+          if (inflight !== undefined) return inflight
+        }
         const task = serial(async () => {
-          const result = await prepare(requestId, typeof body.locale === 'string' ? body.locale : 'en')
-          if (config.rememberPick) await rememberPick('scratch')
-          return result
+          // Receipt admission belongs to the same chain as archive/delete. A
+          // cache hit while deletion is in flight would otherwise bypass the
+          // chain and hand out the Session currently being removed.
+          if (requestId !== '') {
+            const remembered = recentPrepares.get(requestId)
+            if (remembered !== undefined && Date.now() - remembered.at < PREPARE_IDEMPOTENCY_MS) return remembered.value
+          }
+          const reusable = await reusableEntry()
+          const value = reusable !== undefined
+            ? { ...reusable, reused: true }
+            : await createScratch(typeof body.locale === 'string' ? body.locale : 'en')
+          // Asking for a scratch conversation is itself the choice to remember.
+          await rememberPick('scratch').catch(() => {})
+          return value
         })
-        if (!requestId) return task
-        inflightPrepares.set(requestId, task)
-        try { return await task } finally { inflightPrepares.delete(requestId) }
+        if (requestId === '') return task
+        const shared = task.then((value) => {
+          recentPrepares.set(requestId, { at: Date.now(), value })
+          for (const [key, record] of recentPrepares) {
+            if (Date.now() - record.at >= PREPARE_IDEMPOTENCY_MS) recentPrepares.delete(key)
+          }
+          return value
+        }).finally(() => {
+          if (inflightPrepares.get(requestId) === shared) inflightPrepares.delete(requestId)
+        })
+        inflightPrepares.set(requestId, shared)
+        return shared
       },
     },
     {
       path: '/settle',
-      run: async (body) => serial(() => settle(String(body.sessionId ?? ''))),
+      run: async (body) => settle(String(body.sessionId ?? '')),
     },
     {
       path: '/abandon',
       run: async (body) => serial(() => abandon(String(body.sessionId ?? ''), { trash: body.trash !== false })),
     },
-    { path: '/inventory', run: inventory },
+    { path: '/inventory', run: async (body) => inventory(body.fresh === true) },
     { path: '/session-op', run: async (body) => serial(() => sessionOperation(body)) },
     { path: '/probe', run: async (body) => probePath(body) },
     {
       path: '/trash',
-      run: async body => serial(() => deleteScratch(String(body.sessionId ?? ''), {
-        stop: body.stop === true, keepFolder: typeof body.keepFolder === 'boolean' ? body.keepFolder : undefined,
-      })),
+      run: async (body) => serial(() => deleteScratch(String(body.sessionId ?? ''), { stop: body.stop === true })),
     },
     {
       path: '/reveal',
@@ -1450,14 +1483,14 @@ export function apply(ctx, rawConfig, options = {}) {
         return { revealed: true }
       },
     },
-    { path: '/maintenance', run: async body => serial(() => maintenance(body)) },
+    { path: '/maintenance', run: async (body) => maintenance(body) },
   ]
 
   // The browser half talks over same-origin POST routes. `auth: 'required'`
   // declares them to the WebServer, which applies its own browser-trust fence
   // and authentication before the handler runs and passes the admitted Peer as
   // the third argument; a Host without that contract still reaches the local
-  // owner check through its own Connection admission. Registering needs only the HTTP
+  // fence through `admissionRejection`. Registering needs nothing but the HTTP
   // carrier: without it the browser half reports the Host offline.
   ctx.inject(['webServer'], (sctx) => {
     const server = sctx.get('webServer')
@@ -1468,7 +1501,7 @@ export function apply(ctx, rawConfig, options = {}) {
         auth: 'required',
         handler: async (req, res, peer) => {
           try {
-            const rejection = peer === undefined ? fallbackRejection(ctx, req) : ownerRejection(peer)
+            const rejection = admissionRejection(ctx.get('connection'), req, peer)
             if (rejection !== undefined) {
               res.statusCode = rejection
               res.end()
@@ -1504,7 +1537,8 @@ export function apply(ctx, rawConfig, options = {}) {
             log.warn?.(`${route.path} failed: ${messageOf(error)}`)
             sendJson(res, 200, {
               ok: false,
-              ...publicError(error),
+              code: typeof error?.code === 'string' ? error.code : 'INTERNAL',
+              message: messageOf(error),
               ...(Array.isArray(error?.activity) ? { activity: error.activity } : {}),
             })
           }
@@ -1518,17 +1552,18 @@ export function apply(ctx, rawConfig, options = {}) {
     const dispose = ctx.on('session/event', (session, event) => {
       if (event?.type !== 'turn/start') return
       const sessionId = String(session?.id ?? '')
-      if (!SESSION_ID_PATTERN.test(sessionId)) return
-      void serial(() => settle(sessionId)).catch((error) => {
+      if (sessionId === '' || !staged.has(sessionId)) return
+      void settle(sessionId).catch((error) => {
         log.warn?.(`settle after turn/start failed for ${sessionId}: ${messageOf(error)}`)
       })
     })
     ctx.effect(() => dispose, 'session-autospace: settle on first turn')
   }
 
-  // Restore only journaled reservations and finish interrupted transitions.
+  // Activation sweep: rebuild the staged table from durable registrations, then
+  // settle or reclaim whatever a crash or a closed window left behind.
   ctx.inject(['workspaceRegistry', 'sessionController'], () => {
-    void serial(sweep).catch((error) => {
+    void sweep().catch((error) => {
       log.warn?.(`activation sweep failed: ${messageOf(error)}`)
     })
   })

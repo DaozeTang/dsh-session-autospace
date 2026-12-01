@@ -1,11 +1,17 @@
 /**
  * Session Autospace — browser half.
- * The new-conversation workspace menu offers scratch sessions alongside normal
- * workspaces. Settings → Autospace manages the working path and sessions.
  *
- * The client watches staged sessions for a first turn or a switch away. The
- * Host checks their current state before releasing the temporary workspace or
- * archiving an idle blank session.
+ * Two registrations:
+ * - `conversation.hero.workspace` (single): the workspace menu shown by the
+ *   blank-session hero. It lists the real Workspaces, keeps the shipped
+ *   "Add workspace…" action, and adds "No workspace", which asks the Host for a
+ *   scratch session and opens it.
+ * - `settings.section` (its own Settings page): working path, feature
+ *   switches, and the scratch-conversation manager.
+ *
+ * The page also owns the client-side settling channels: it watches each staged
+ * conversation for its first turn (settle) and for the main view leaving it
+ * (abandon). The Host owns the same state durably; both sides are idempotent.
  *
  * @module dsh-session-autospace/client
  */
@@ -27,8 +33,6 @@ window.__ModuleLoader__.load({
 
     const EN = {
       'menu.section': 'Workspaces',
-      'menu.search': 'Search workspaces',
-      'menu.noResults': 'No matching workspaces',
       'menu.add': 'Add workspace…',
       'menu.scratch': 'No workspace',
       'menu.loading': 'Loading workspaces…',
@@ -37,19 +41,19 @@ window.__ModuleLoader__.load({
       'menu.preparing': 'Creating folder…',
       'menu.failed': 'Could not start the conversation',
       'menu.hostUnavailable': 'Plugin host channel unavailable',
-      'menu.reveal': "Show in file manager",
+      'menu.reveal': 'Show in Finder',
       'section.nav': 'Autospace',
       'section.title': 'Session Autospace',
       'section.intro': 'Working path, feature switches, and the scratch conversations this plugin created.',
       'path.title': 'Working path',
-      'path.desc': 'Each scratch conversation starts in its own folder under this path. DSH controls its sandbox permissions.',
+      'path.desc': 'Every new conversation gets its own folder under this path, named after its session. That folder is the conversation\'s working directory and sandbox boundary.',
       'path.effective': 'In use',
       'path.default': 'Default',
       'path.placeholder': '~/DSH',
       'path.choose': 'Choose…',
       'path.save': 'Save',
       'path.reset': 'Restore default',
-      'path.reveal': "Show in file manager",
+      'path.reveal': 'Show in Finder',
       'path.saving': 'Saving…',
       'path.saved': 'Saved',
       'path.invalid': 'Enter an absolute path.',
@@ -64,25 +68,20 @@ window.__ModuleLoader__.load({
       'toggle.management': 'Conversation manager',
       'toggle.management.desc': 'Shows the scratch-conversation manager on this page.',
       'toggle.trashOnDelete': 'Move folders to the Trash',
-      'toggle.trashOnDelete.desc': "On deletion, Autospace can move the conversation’s folder and its contents to the system Trash. Automatic cleanup moves only empty folders. Shared folders and folders with unverified ownership stay in place.",
+      'toggle.trashOnDelete.desc': 'Deleting or abandoning a conversation moves its empty folder to the system Trash instead of deleting it.',
       'toggle.reuseBlank': 'Reuse an untouched conversation',
       'toggle.reuseBlank.desc': 'Picking "No workspace" again reopens the blank scratch conversation instead of creating another folder.',
       'toggle.abandonOnSwitch': 'Discard on switching away',
-      'toggle.abandonOnSwitch.desc': "When you leave an untouched scratch conversation, Autospace checks that its work has stopped before archiving it. With this switch off, the conversation stays available in Ungrouped.",
+      'toggle.abandonOnSwitch.desc': 'Leaving a blank scratch conversation archives it and cleans up its folder. Turned off, it stays in Ungrouped for you to handle here.',
       'toggle.autoReclaim': 'Reclaim untouched conversations',
-      'toggle.autoReclaim.desc': "At startup, archive eligible idle, untouched conversations after this many hours. Set to 0 to turn off automatic reclaim.",
+      'toggle.autoReclaim.desc': 'Blank conversations older than this many hours are archived and cleaned up when the plugin starts. 0 keeps them forever.',
       'toggle.hours': 'hours',
       'manage.title': 'Scratch conversations',
-      'manage.rootChanged': 'The working path changed. Refresh to load its conversations.',
       'manage.refresh': 'Refresh',
       'manage.search': 'Search title, session ID, or path',
       'manage.empty': 'No scratch conversations yet. Choose "No workspace" on the new-conversation screen to create one.',
       'manage.emptyFilter': 'Nothing matches this filter.',
-      'manage.count': '{total} total{size}{blank}{missing}',
-      'manage.sizeIdle': 'Sizes not measured',
-      'manage.sizeBusy': 'Measuring folder sizes…',
-      'manage.sizeUnknown': 'Size unavailable',
-      'manage.sizePartial': 'At least {size} (incomplete scan)',
+      'manage.count': '{total} total · ≈ {size}{blank}{missing}',
       'manage.countBlank': ' · {n} new',
       'manage.countMissing': ' · missing: {n}',
       'filter.all': 'All',
@@ -108,14 +107,13 @@ window.__ModuleLoader__.load({
       'badge.archived': 'Archived',
       'badge.missing': 'Folder missing',
       'action.open': 'Open conversation',
-      'action.openArchived': 'Unarchive the conversation to open it.',
       'action.rename': 'Rename',
       'action.pin': 'Pin',
       'action.unpin': 'Unpin',
       'action.pinArchived': 'Unarchive the conversation before pinning it.',
       'action.archive': 'Archive',
       'action.unarchive': 'Unarchive',
-      'action.reveal': "Show in file manager",
+      'action.reveal': 'Show in Finder',
       'action.copyPath': 'Copy path',
       'action.trash': 'Move to Trash',
       'action.trashRunning': 'Stop and move to Trash',
@@ -136,51 +134,47 @@ window.__ModuleLoader__.load({
       'bulk.keptFolders': '{n} folders stayed: the system Trash is unavailable.',
       'bulk.countDone': '{n} trashed',
       'bulk.countKept': '{n} folders kept',
-      'bulk.countShared': '{n} shared folders kept',
-      'bulk.countUnverified': '{n} folders kept because ownership could not be verified',
       'bulk.countPending': '{n} waiting for work to stop',
       'bulk.countFailed': '{n} failed',
       'confirm.trash.title': 'Move to Trash?',
-      'confirm.trash.body': "Archive this conversation and move its folder, including its contents, to the system Trash if Autospace verifies exclusive use. The conversation can be restored from the archive.",
+      'confirm.trash.body': 'The conversation is archived (restorable from the archive section) and its folder moves to the system Trash.',
       'confirm.trash.confirm': 'Move to Trash',
-      'confirm.trash.named': "Archive “{name}” and move its folder, including its contents, to the system Trash if Autospace verifies exclusive use. The conversation can be restored from the archive.",
+      'confirm.trash.named': '“{name}” is archived (restorable from the archive section) and its folder moves to the system Trash.',
       'confirm.trashRunning.title': 'Stop and move to Trash?',
-      'confirm.trashRunning.body': "Stop the remaining work and archive this conversation. Its folder and contents can move to the system Trash once Autospace verifies that work has stopped and the folder is exclusively used.",
+      'confirm.trashRunning.body': 'This conversation is still running. Moving it to the Trash stops the current turn, archives the conversation, and moves its folder to the system Trash.',
       'confirm.trashRunning.confirm': 'Stop and move to Trash',
       'confirm.trashKeep.title': 'Archive conversation?',
-      'confirm.trashKeep.named': "Archive “{name}” and keep its folder. You can restore the conversation from Archived.",
+      'confirm.trashKeep.named': '“{name}” is archived (restorable from the archive section). Its folder is kept because Trash cleanup is off.',
       'confirm.trashKeep.confirm': 'Archive',
       'confirm.trashKeepRunning.title': 'Stop and archive?',
-      'confirm.trashKeepRunning.body': "Stop this conversation’s remaining work and archive it. Its folder stays in place.",
+      'confirm.trashKeepRunning.body': 'This conversation still has work. Archiving stops it; the folder is kept because Trash cleanup is off.',
       'confirm.bulkTrash.title': 'Move {n} conversations to the Trash?',
-      'confirm.bulkTrash.body': "Archive the selected conversations. Autospace can move their folders and contents to the system Trash. Shared folders and folders with unverified ownership are kept.",
+      'confirm.bulkTrash.body': 'These conversations are archived (restorable from the archive section) and their folders move to the system Trash.',
       'confirm.bulkTrashKeep.title': 'Archive {n} conversations?',
-      'confirm.bulkTrashKeep.body': "Archive these conversations and keep their folders. You can restore the conversations from Archived.",
-      'confirm.bulkTrashKeepRunning.body': "Stop any remaining work and archive these conversations. Their folders stay in place.",
+      'confirm.bulkTrashKeep.body': 'These conversations are archived (restorable from the archive section). Their folders are kept because Trash cleanup is off.',
+      'confirm.bulkTrashKeepRunning.body': 'These conversations are archived. Any remaining work stops first; their folders are kept because Trash cleanup is off.',
       'confirm.bulkTrashRunning.title': 'Stop running conversations and move to the Trash?',
-      'confirm.bulkTrashRunning.body': "Stop any remaining work and archive the selected conversations. Autospace can move their folders and contents to the system Trash after work stops. Shared folders and folders with unverified ownership are kept.",
+      'confirm.bulkTrashRunning.body': 'These conversations are archived (restorable from the archive section) and their folders move to the system Trash. Any conversation still running stops its current turn first.',
       'confirm.rename.title': 'Rename conversation',
       'confirm.rename.save': 'Rename',
       'confirm.reclaim.title': 'Reclaim untouched conversations?',
-      'confirm.reclaim.body': "Archive eligible idle conversations that have remained untouched for at least {hours} hours. Only empty folders with verified ownership and exclusive use can move to the Trash.",
+      'confirm.reclaim.body': 'These blank conversations are archived and their empty folders are cleaned up.',
       'confirm.orphans.title': 'Clean orphan folders?',
-      'confirm.orphans.body': "Move the listed Autospace folders and their contents to the system Trash. Autospace rechecks that each folder belongs to it and has no remaining session or workspace claims.",
+      'confirm.orphans.body': 'These folders are named like a session but no conversation claims them. Each one moves to the system Trash.',
       'confirm.continue': 'Continue',
       'dialog.cancel': 'Cancel',
       'dialog.close': 'Close',
       'maintain.title': 'Maintenance',
       'maintain.reclaim': 'Reclaim new conversations',
-      'maintain.reclaim.desc': "Manual reclaim checks untouched conversations at least {hours} hours old.",
+      'maintain.reclaim.desc': 'Blank conversations older than the reclaim threshold.',
       'maintain.reclaim.empty': 'Nothing to reclaim.',
       'maintain.orphans': 'Clean orphan folders',
-      'maintain.orphans.desc': "Verified Autospace folders that no conversation or workspace uses.",
+      'maintain.orphans.desc': 'Folders named like a session that no conversation claims.',
       'maintain.orphans.empty': 'No orphan folders.',
       'maintain.rebuild': 'Rebuild missing folders',
       'maintain.rebuild.desc': 'Recreate the working folder of a conversation whose folder was deleted.',
       'maintain.rebuild.empty': 'Every folder is present.',
       'maintain.result': '{changed} changed · {skipped} skipped',
-      'maintain.partial': '{n} incomplete',
-      'confirm.reclaimKeep.body': 'Archive eligible idle conversations untouched for at least {hours} hours and keep their folders.',
       'status.title': 'Status',
       'status.version': 'DSH',
       'status.caps': 'Capabilities',
@@ -189,15 +183,15 @@ window.__ModuleLoader__.load({
       'status.sweep': 'Last sweep',
       'status.yes': 'available',
       'status.no': 'unavailable',
-      'note.groups': "A staged scratch conversation appears under a temporary “No workspace” group. The group is removed when the conversation settles.",
-      'note.workflow': "Archiving keeps the conversation history. Restore the conversation from Archived and restore a moved folder separately from the system Trash.",
+      'note.groups': 'While a conversation is staged, the sidebar shows a temporary "No workspace" group beside any Ungrouped group it already has. Both return to one on send, or when you switch away.',
+      'note.workflow': 'DSH has no permanent delete: deleting archives the conversation and, when Trash cleanup is on, moves its folder to the system Trash. Enabled features are undone by turning them off or disabling the plugin; existing conversations and folders stay.',
       'error.load': 'Could not read the plugin state.',
       'error.host': 'The plugin host is unavailable. Reopen this page or check that the plugin is enabled.',
       'error.generic': 'Something went wrong.',
       'toast.copied': 'Path copied',
-      'toast.revealed': "Shown in file manager",
+      'toast.revealed': 'Shown in Finder',
       'toast.done': 'Done',
-      'toast.trashUnavailable': "The system Trash is unavailable. The folder stays in place.",
+      'toast.trashUnavailable': 'The system Trash is unavailable. Use "Show in Finder" instead.',
       'chip.hint': 'for this conversation',
       'misc.newTitle': 'New Session',
       'misc.none': '—',
@@ -212,13 +206,12 @@ window.__ModuleLoader__.load({
       'confirm.bulkArchiveRunning.title': "Stop running conversations and archive?",
       'confirm.bulkArchiveRunning.body': "These conversations are archived. Any conversation still running stops its current turn first.",
       'toast.trashLeft': "Archived. The folder stayed: {reason}",
-      'toast.trashSkipped': 'Archived. The folder was kept.',
-      'toast.trashShared': 'Archived. Another conversation uses this folder, so it was kept.',
-      'toast.trashUnverified': 'Archived. Autospace could not verify that it owns this folder, so it was kept.',
+      'toast.trashSkipped': "Archived. The folder was kept because \"move folders to the Trash\" is off.",
       'toast.stopPending': 'Archived. The folder was kept while work stops; open Archived and retry after it settles.',
       'path.checking': "Checking…",
       'path.notWritable': "This path cannot be created; pick a writable folder.",
-      'path.readOnly': "Path and feature settings are read-only in this profile.",
+      'path.reveal': "Show in Finder",
+      'path.readOnly': "Configuration cannot be saved in this profile, so these switches are read-only.",
       'manage.inventoryError': "Could not read the folders: {message}",
       'action.archiveRunning': "Archive (stops the running turn)",
       'time.now': 'just now',
@@ -229,8 +222,6 @@ window.__ModuleLoader__.load({
 
     const ZH = {
       'menu.section': '工作区',
-      'menu.search': '搜索工作区',
-      'menu.noResults': '没有匹配的工作区',
       'menu.add': '添加工作区…',
       'menu.scratch': '不指定工作区',
       'menu.loading': '正在载入工作区…',
@@ -239,19 +230,19 @@ window.__ModuleLoader__.load({
       'menu.preparing': '正在创建文件夹…',
       'menu.failed': '无法开始这次对话',
       'menu.hostUnavailable': '插件宿主通道不可用',
-      'menu.reveal': "在文件管理器中显示",
+      'menu.reveal': '在访达中显示',
       'section.nav': 'Autospace',
       'section.title': 'Session Autospace',
       'section.intro': '工作路径、功能开关，以及插件创建的临时会话。',
       'path.title': '工作路径',
-      'path.desc': '每个临时会话都从此路径下以会话 ID 命名的独立文件夹开始。沙盒权限由 DSH 控制。',
+      'path.desc': '每个新对话都在此路径下获得以 session ID 命名的独立文件夹，它就是该对话的工作目录与沙盒边界。',
       'path.effective': '当前生效',
       'path.default': '默认',
       'path.placeholder': '~/DSH',
       'path.choose': '选择目录…',
       'path.save': '保存',
       'path.reset': '恢复默认',
-      'path.reveal': "在文件管理器中显示",
+      'path.reveal': '在访达中显示',
       'path.saving': '正在保存…',
       'path.saved': '已保存',
       'path.invalid': '请输入绝对路径。',
@@ -266,25 +257,20 @@ window.__ModuleLoader__.load({
       'toggle.management': '会话管理区',
       'toggle.management.desc': '在本页显示临时会话管理区。',
       'toggle.trashOnDelete': '删除时回收文件夹',
-      'toggle.trashOnDelete.desc': "手动删除会话时，可将其文件夹连同内容移入系统废纸篓。自动清理只回收空文件夹。共用或无法确认归属的文件夹会保留。",
+      'toggle.trashOnDelete.desc': '删除或放弃对话时把空文件夹移入系统废纸篓，而不是直接删除。',
       'toggle.reuseBlank': '复用未开始的会话',
       'toggle.reuseBlank.desc': '再次选择「不指定工作区」时回到当前空白的临时会话，而不是新建一个文件夹。',
       'toggle.abandonOnSwitch': '切换走时自动消失',
-      'toggle.abandonOnSwitch.desc': "离开未开始的临时会话时，Autospace 会先确认没有工作在运行，再将其归档。关闭后，会话会保留在「未分组」中。",
+      'toggle.abandonOnSwitch.desc': '离开空白的临时会话时归档它并清理文件夹。关闭后它留在未分组里，由本页处置。',
       'toggle.autoReclaim': '自动回收未开始的会话',
-      'toggle.autoReclaim.desc': "启动时，归档超过此时长、尚未开始且已确认空闲的临时会话。设为 0 可关闭自动回收。",
+      'toggle.autoReclaim.desc': '超过这么多小时的空白对话，在插件启动时归档并清理。0 表示不自动回收。',
       'toggle.hours': '小时',
       'manage.title': '临时会话',
-      'manage.rootChanged': '工作路径已更改，请刷新以加载该路径下的会话。',
       'manage.refresh': '刷新',
       'manage.search': '搜索标题、session ID 或路径',
       'manage.empty': '还没有临时会话。在新建对话页选择「不指定工作区」即可创建。',
       'manage.emptyFilter': '没有符合当前筛选的会话。',
-      'manage.count': '共 {total} 个{size}{blank}{missing}',
-      'manage.sizeIdle': '尚未测量大小',
-      'manage.sizeBusy': '正在测量文件夹大小…',
-      'manage.sizeUnknown': '无法获取大小',
-      'manage.sizePartial': '至少 {size}（扫描不完整）',
+      'manage.count': '共 {total} 个 · 占用 ≈ {size}{blank}{missing}',
       'manage.countBlank': ' · 未开始 {n}',
       'manage.countMissing': ' · 缺失 {n}',
       'filter.all': '全部',
@@ -310,14 +296,13 @@ window.__ModuleLoader__.load({
       'badge.archived': '已归档',
       'badge.missing': '文件夹缺失',
       'action.open': '打开会话',
-      'action.openArchived': '请先取消归档，再打开会话。',
       'action.rename': '重命名',
       'action.pin': '置顶',
       'action.unpin': '取消置顶',
       'action.pinArchived': '请先取消归档，再置顶这个会话。',
       'action.archive': '归档',
       'action.unarchive': '取消归档',
-      'action.reveal': "在文件管理器中显示",
+      'action.reveal': '在访达中显示',
       'action.copyPath': '复制路径',
       'action.trash': '移入废纸篓',
       'action.trashRunning': '停止并移入废纸篓',
@@ -338,51 +323,47 @@ window.__ModuleLoader__.load({
       'bulk.keptFolders': '{n} 个文件夹未能回收：系统废纸篓不可用。',
       'bulk.countDone': '{n} 个已回收',
       'bulk.countKept': '{n} 个文件夹保留',
-      'bulk.countShared': '保留了 {n} 个共用文件夹',
-      'bulk.countUnverified': '保留了 {n} 个无法确认归属的文件夹',
       'bulk.countPending': '{n} 个正在等待工作停止',
       'bulk.countFailed': '{n} 个失败',
       'confirm.trash.title': '移入废纸篓？',
-      'confirm.trash.body': "归档此会话。确认文件夹归 Autospace 管理且由该会话独占后，文件夹及其内容将移入系统废纸篓。会话可从归档区恢复。",
+      'confirm.trash.body': '会话将被归档（可在侧栏归档区恢复），文件夹移入系统废纸篓。',
       'confirm.trash.confirm': '移入废纸篓',
-      'confirm.trash.named': "归档「{name}」。确认文件夹归 Autospace 管理且由该会话独占后，文件夹及其内容将移入系统废纸篓。会话可从归档区恢复。",
+      'confirm.trash.named': '「{name}」将被归档（可在归档区恢复），其文件夹移入系统废纸篓。',
       'confirm.trashRunning.title': '停止并移入废纸篓？',
-      'confirm.trashRunning.body': "停止剩余工作并归档会话。确认工作已停止、文件夹归 Autospace 管理且由该会话独占后，文件夹及其内容可移入系统废纸篓。",
+      'confirm.trashRunning.body': '这个会话仍在运行。移入废纸篓会停止当前回合、归档会话，并把文件夹移入系统废纸篓。',
       'confirm.trashRunning.confirm': '停止并移入废纸篓',
       'confirm.trashKeep.title': '归档会话？',
-      'confirm.trashKeep.named': "归档「{name}」并保留其文件夹。会话可从归档区恢复。",
+      'confirm.trashKeep.named': '「{name}」将被归档（可在归档区恢复）。因为关闭了废纸篓回收，文件夹会保留。',
       'confirm.trashKeep.confirm': '归档',
       'confirm.trashKeepRunning.title': '停止并归档？',
-      'confirm.trashKeepRunning.body': "停止会话的剩余工作并归档，文件夹会保留在原处。",
+      'confirm.trashKeepRunning.body': '这个会话仍有工作。归档会停止它；因为关闭了废纸篓回收，文件夹会保留。',
       'confirm.bulkTrash.title': '将 {n} 个会话移入废纸篓？',
-      'confirm.bulkTrash.body': "归档所选会话，并将符合条件的文件夹及其内容移入系统废纸篓。共用或无法确认归属的文件夹会保留。",
+      'confirm.bulkTrash.body': '这些会话将被归档（可在侧栏归档区恢复），它们的文件夹移入系统废纸篓。',
       'confirm.bulkTrashKeep.title': '归档 {n} 个会话？',
-      'confirm.bulkTrashKeep.body': "归档这些会话并保留其文件夹。会话可从归档区恢复。",
-      'confirm.bulkTrashKeepRunning.body': "停止剩余工作并归档这些会话，文件夹会保留在原处。",
+      'confirm.bulkTrashKeep.body': '这些会话将被归档（可在侧栏归档区恢复）。因为关闭了废纸篓回收，文件夹会保留。',
+      'confirm.bulkTrashKeepRunning.body': '这些会话将被归档，剩余工作会先停止；因为关闭了废纸篓回收，文件夹会保留。',
       'confirm.bulkTrashRunning.title': '停止运行中的会话并移入废纸篓？',
-      'confirm.bulkTrashRunning.body': "停止剩余工作并归档所选会话。确认工作停止后，将符合条件的文件夹及其内容移入系统废纸篓。共用或无法确认归属的文件夹会保留。",
+      'confirm.bulkTrashRunning.body': '这些会话将被归档（可在侧栏归档区恢复），它们的文件夹移入系统废纸篓；仍在运行的会话会先停止当前回合。',
       'confirm.rename.title': '重命名会话',
       'confirm.rename.save': '重命名',
       'confirm.reclaim.title': '回收未开始的会话？',
-      'confirm.reclaim.body': "归档至少 {hours} 小时未开始且已确认空闲的临时会话。仅回收归属明确且由该会话独占的空文件夹。",
+      'confirm.reclaim.body': '这些空白会话将被归档，其空文件夹会被清理。',
       'confirm.orphans.title': '清理孤立文件夹？',
-      'confirm.orphans.body': "将列出的 Autospace 文件夹及其内容移入系统废纸篓。操作前会再次确认文件夹归属，以及是否仍有会话或工作区在使用。",
+      'confirm.orphans.body': '这些文件夹形如会话，但没有任何对话对应。它们将被移入系统废纸篓。',
       'confirm.continue': '继续',
       'dialog.cancel': '取消',
       'dialog.close': '关闭',
       'maintain.title': '维护',
       'maintain.reclaim': '清理未开始',
-      'maintain.reclaim.desc': "手动回收会检查至少 {hours} 小时未开始的临时会话。",
+      'maintain.reclaim.desc': '超过阈值的空白对话。',
       'maintain.reclaim.empty': '没有可清理的会话。',
       'maintain.orphans': '清理孤立文件夹',
-      'maintain.orphans.desc': "已确认属于 Autospace 且没有会话或工作区使用的文件夹。",
+      'maintain.orphans.desc': '形如会话却没有任何对话对应的文件夹。',
       'maintain.orphans.empty': '没有孤立文件夹。',
       'maintain.rebuild': '重建缺失文件夹',
       'maintain.rebuild.desc': '为目录已被删除的对话重新创建目录。',
       'maintain.rebuild.empty': '所有文件夹都在。',
       'maintain.result': '已处理 {changed} 项 · 跳过 {skipped} 项',
-      'maintain.partial': '{n} 项未完成',
-      'confirm.reclaimKeep.body': '归档至少 {hours} 小时未开始且已确认空闲的临时会话，并保留其文件夹。',
       'status.title': '状态',
       'status.version': 'DSH',
       'status.caps': '能力探测',
@@ -391,15 +372,15 @@ window.__ModuleLoader__.load({
       'status.sweep': '上次清扫',
       'status.yes': '可用',
       'status.no': '不可用',
-      'note.groups': "暂存的临时会话会出现在「不指定工作区」分组下，暂存结束后该临时分组会被移除。",
-      'note.workflow': "归档后仍保留会话记录。会话可从归档区恢复，已回收的文件夹可从系统废纸篓单独恢复。",
+      'note.groups': '暂存期间侧栏会临时多出「不指定工作区」分组；若已有未分组分组，两者并存。发送或切走即恢复为一个。',
+      'note.workflow': 'DSH 没有永久删除：删除会归档对话；开启「删除时回收文件夹」时，还会把文件夹移入系统废纸篓。关闭开关或禁用插件即可复原对应界面，已产生的会话与目录保留。',
       'error.load': '无法读取插件状态。',
       'error.host': '插件宿主不可用。请重新打开本页，或确认插件已启用。',
       'error.generic': '操作失败。',
       'toast.copied': '已复制路径',
-      'toast.revealed': "已在文件管理器中显示",
+      'toast.revealed': '已在访达中显示',
       'toast.done': '已完成',
-      'toast.trashUnavailable': "系统废纸篓不可用，文件夹会保留在原处。",
+      'toast.trashUnavailable': '系统废纸篓不可用，请改用「在访达中显示」手动处理。',
       'chip.hint': '本次对话',
       'misc.newTitle': '新会话',
       'misc.none': '—',
@@ -414,13 +395,12 @@ window.__ModuleLoader__.load({
       'confirm.bulkArchiveRunning.title': "停止运行中的会话并归档？",
       'confirm.bulkArchiveRunning.body': "这些会话会被归档；仍在运行的会话会先停止当前回合。",
       'toast.trashLeft': "已归档。文件夹保留：{reason}",
-      'toast.trashSkipped': '已归档，文件夹已保留。',
-      'toast.trashShared': '已归档。另一个会话也在使用这个文件夹，因此已保留。',
-      'toast.trashUnverified': '已归档。无法确认这个文件夹属于 Autospace，因此已保留。',
+      'toast.trashSkipped': "已归档。因为「删除时回收文件夹」关闭，文件夹被保留。",
       'toast.stopPending': '已归档。工作停止期间文件夹暂时保留；停止完成后请到「已归档」重试。',
       'path.checking': "正在检查…",
       'path.notWritable': "该路径无法创建，请选一个可写的目录。",
-      'path.readOnly': "当前配置仅允许查看工作路径和功能设置。",
+      'path.reveal': "在访达中显示",
+      'path.readOnly': "当前 profile 无法保存配置，这些开关只能查看。",
       'manage.inventoryError': "无法读取文件夹：{message}",
       'action.archiveRunning': "归档（会停止运行中的这一轮）",
       'time.now': '刚刚',
@@ -473,7 +453,6 @@ window.__ModuleLoader__.load({
       inventory: null,
       inventoryError: null,
       inventoryAt: 0,
-      measuringRoot: null,
       saving: false,
       configError: null,
       toast: null,
@@ -504,12 +483,11 @@ window.__ModuleLoader__.load({
      * @param body - JSON body.
      * @returns the route's value.
      */
-    async function request(route, body, signal) {
+    async function request(route, body) {
       const response = await fetch(ROUTE_PREFIX + route, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         credentials: 'same-origin',
-        signal,
         body: JSON.stringify(body ?? {}),
       })
       let payload
@@ -532,40 +510,24 @@ window.__ModuleLoader__.load({
      * Re-read the Host read model.
      * @returns the status value, or undefined when the Host is unreachable.
      */
-    async function refreshStatus(fresh = false) {
-      const generation = RUNTIME.generation
-      if (!RUNTIME.ctx) return undefined
-      if (!fresh && inflightStatus && inflightStatus.generation === generation) return inflightStatus.task
-      const read = { generation, pickRevision: RUNTIME.pickRevision }
-      inflightStatus = read
-      const current = () => inflightStatus === read && RUNTIME.generation === generation
-      read.task = (async () => {
+    async function refreshStatus() {
+      if (inflightStatus !== undefined) return inflightStatus
+      inflightStatus = (async () => {
         try {
-          let value = await request('/status')
-          if (!current()) return undefined
-          const previous = store.get().status
-          if (RUNTIME.pickRevision !== read.pickRevision && previous?.lastPick !== undefined) {
-            value = { ...value, lastPick: previous.lastPick }
-          }
-          const changedRoot = previous?.root !== value.root
-          if (changedRoot) inflightInventory = undefined
-          store.set({ status: value, statusError: null, statusAt: Date.now(),
-            ...(changedRoot ? { inventory: null, inventoryError: null, inventoryAt: 0, measuringRoot: null } : {}),
-          })
+          const value = await request('/status')
+          store.set({ status: value, statusError: null, statusAt: Date.now() })
           RUNTIME.syncSlots()
-          RUNTIME.reconcileStaged?.(value)
+          for (const staged of value.staged ?? []) RUNTIME.watchSession(String(staged.sessionId))
           return value
         } catch (error) {
-          if (current()) {
-            store.set({ statusError: { message: messageOf(error), code: error?.code } })
-            RUNTIME.syncSlots()
-          }
+          store.set({ statusError: { message: messageOf(error), code: error?.code } })
+          RUNTIME.syncSlots()
           return undefined
         } finally {
-          if (inflightStatus === read) inflightStatus = undefined
+          inflightStatus = undefined
         }
       })()
-      return read.task
+      return inflightStatus
     }
 
     /**
@@ -573,7 +535,6 @@ window.__ModuleLoader__.load({
      * @param kind - `'scratch'` or `'workspace'`.
      */
     function setLastPick(kind) {
-      RUNTIME.pickRevision = (RUNTIME.pickRevision ?? 0) + 1
       const status = store.get().status
       if (status === null || status === undefined) return
       if (status.lastPick === kind) return
@@ -586,11 +547,11 @@ window.__ModuleLoader__.load({
      * @param kind - `'scratch'` or `'workspace'`.
      */
     async function rememberPick(kind) {
-      const supportsMemory = store.get().status?.lastPick !== undefined
       setLastPick(kind)
       // A Host that predates the field answers `/status` without it; keep the
       // page coherent but skip a write that would only 404.
-      if (!supportsMemory) return
+      const status = store.get().status
+      if (status !== null && status !== undefined && status.lastPick === undefined) return
       try {
         await request('/memory', { kind })
       } catch (error) {
@@ -602,33 +563,21 @@ window.__ModuleLoader__.load({
      * Re-read the folder inventory (the Host caches it briefly).
      * @returns the inventory value, or undefined on failure.
      */
-    async function refreshInventory(fresh = false, sizes = false) {
-      const generation = RUNTIME.generation
-      const state = store.get()
-      const root = state.status?.root
-      if (!RUNTIME.ctx || !root || state.statusError || state.status.config?.management === false
-          || state.status.caps?.workspaceRegistry === false) return undefined
-      if (!fresh && inflightInventory?.root === root && inflightInventory.generation === generation
-          && inflightInventory.sizes === sizes) return inflightInventory.task
-      const read = { root, generation, sizes }
-      inflightInventory = read
-      store.set({ measuringRoot: sizes ? root : null })
-      const current = () => inflightInventory === read && RUNTIME.generation === generation && store.get().status?.root === root
-      read.task = (async () => {
+    async function refreshInventory(fresh = false) {
+      if (inflightInventory !== undefined) return inflightInventory
+      inflightInventory = (async () => {
         try {
-          const value = await request('/inventory', { sizes, ...(fresh ? { fresh: true } : {}) })
-          if (!current()) return undefined
-          if (value?.root !== root) throw new Error(RUNTIME.t('manage.rootChanged'))
-          store.set({ inventory: value, inventoryError: null, inventoryAt: Date.now(), measuringRoot: null })
+          const value = await request('/inventory', fresh === true ? { fresh: true } : {})
+          store.set({ inventory: value, inventoryError: null, inventoryAt: Date.now() })
           return value
         } catch (error) {
-          if (current()) store.set({ inventoryError: { message: messageOf(error), code: error?.code }, measuringRoot: null })
+          store.set({ inventoryError: { message: messageOf(error), code: error?.code } })
           return undefined
         } finally {
-          if (inflightInventory === read) inflightInventory = undefined
+          inflightInventory = undefined
         }
       })()
-      return read.task
+      return inflightInventory
     }
 
     /**
@@ -638,20 +587,20 @@ window.__ModuleLoader__.load({
      * @param timeoutMs - how long to keep asking.
      * @returns true when the Host reports the new values.
      */
-    async function waitForConfig(patch, generation, timeoutMs = 5000) {
+    async function waitForConfig(patch, timeoutMs = 5000) {
       const deadline = Date.now() + timeoutMs
-      while (Date.now() < deadline && RUNTIME.generation === generation) {
+      while (Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 220))
-        if (RUNTIME.generation !== generation) return false
-        const value = await refreshStatus(true)
-        if (value && Object.entries(patch).every(([key, expected]) => value.config?.[key] === expected)) return true
+        try {
+          const value = await request('/status')
+          store.set({ status: value, statusError: null, statusAt: Date.now() })
+          RUNTIME.syncSlots()
+          if (Object.entries(patch).every(([key, expected]) => value.config?.[key] === expected)) return true
+        } catch {
+          // The plugin is restarting; ask again.
+        }
       }
       return false
-    }
-
-    function canEditConfig() {
-      const { status, statusError, saving } = store.get()
-      return Boolean(RUNTIME.ctx && status && !statusError && !saving && status.caps?.configEditor !== false)
     }
 
     /**
@@ -660,8 +609,6 @@ window.__ModuleLoader__.load({
      * @returns true when the Host reports the new values.
      */
     async function saveConfig(patch) {
-      if (!canEditConfig()) return false
-      const generation = RUNTIME.generation
       store.set({ saving: true, configError: null })
       const current = store.get().status
       if (current !== null && current !== undefined) {
@@ -675,15 +622,13 @@ window.__ModuleLoader__.load({
       } catch (error) {
         failure = error
       }
-      if (generation !== RUNTIME.generation) return false
-      const landed = !failure?.code && await waitForConfig(patch, generation)
-      if (generation !== RUNTIME.generation) return false
+      const landed = await waitForConfig(patch)
       if (landed) {
         store.set({ saving: false, configError: null })
         return true
       }
       store.set({ saving: false, configError: { message: messageOf(failure ?? new Error('not applied')) } })
-      await refreshStatus(true)
+      await refreshStatus()
       return false
     }
 
@@ -821,11 +766,7 @@ window.__ModuleLoader__.load({
      * @returns the trimmed path.
      */
     function trimPath(value) {
-      const path = String(value ?? '')
-      const windows = /^[a-z]:[\\/]|^\\\\/i.test(path)
-      const normalized = windows ? path.replace(/\\/g, '/') : path
-      if (normalized === '/' || /^[a-z]:\/+$/i.test(normalized)) return normalized.replace(/\/+$/, '/')
-      return normalized.replace(/\/+$/, '')
+      return String(value ?? '').replace(/\/+$/, '')
     }
 
     /**
@@ -839,19 +780,20 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Whether a cwd is the session's own directory immediately under the root.
+     * Whether a cwd is a scratch folder directly under the root.
      * @param cwd - session working directory.
-     * @param root - effective working path.
-     * @param sessionId - expected folder name when checking a session row.
+     * @param root - effective working path (may be unknown).
+     * @returns true when it matches `<root>/session-<uuid>`.
      */
-    function isScratchCwd(cwd, root, sessionId) {
-      if (typeof root !== 'string' || !root || typeof cwd !== 'string') return false
-      const id = baseName(cwd)
-      if (!SESSION_ID_PATTERN.test(id) || (sessionId !== undefined && id !== sessionId)) return false
-      const path = trimPath(cwd)
-      const expected = trimPath(root).replace(/\/$/, '') + '/' + id
-      if (/^[a-z]:\/|^\/\//i.test(expected)) return path.toLowerCase() === expected.toLowerCase()
-      return path === expected
+    function isScratchCwd(cwd, root) {
+      if (typeof cwd !== 'string' || cwd === '') return false
+      const base = baseName(cwd)
+      if (!SESSION_ID_PATTERN.test(base)) return false
+      // With the effective working path known, a folder from an earlier path is
+      // an ordinary conversation here, not a scratch one: its immutable cwd
+      // still points at the old directory.
+      if (typeof root === 'string' && root !== '') return trimPath(cwd) === `${trimPath(root)}/${base}`
+      return true
     }
 
     /**
@@ -870,7 +812,7 @@ window.__ModuleLoader__.load({
       const workspace = (workspaces.list.getSnapshot()?.items ?? [])
         .find(item => (item.sessionIds ?? []).includes(current.id))
       if (workspace === undefined) return undefined
-      return { workspaceId: String(workspace.workspaceId), scratch: isScratchWorkspace(workspace.workspaceId) }
+      return { workspaceId: String(workspace.workspaceId), scratch: isScratchCwd(workspace.path) }
     }
 
     /**
@@ -1057,8 +999,7 @@ window.__ModuleLoader__.load({
   animation: dsa-menu-in 120ms ease-out;
 }
 @keyframes dsa-menu-in { from { opacity: 0; transform: translateY(-4px) } to { opacity: 1; transform: none } }
-.dsa-menu-search { margin: 4px; padding: 6px 8px; color: inherit; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; font: inherit; }
-.dsa-menu-body { max-height: min(60vh, 198px); overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+.dsa-menu-body { max-height: min(60vh, 420px); overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
 .dsa-menu-label { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); padding: 4px 10px 2px; }
 .dsa-menu-item {
   display: flex; align-items: center; gap: 8px; width: 100%;
@@ -1296,7 +1237,7 @@ window.__ModuleLoader__.load({
         'aria-label': label,
         className: 'dsa-switch',
         disabled: disabled === true,
-        onClick: () => { if (!disabled) onChange(checked !== true) },
+        onClick: () => { onChange(checked !== true) },
       })
     }
 
@@ -1310,7 +1251,7 @@ window.__ModuleLoader__.load({
       const confirmRef = useRef(null)
       const cancelRef = useRef(null)
       const cancelLatest = useRef(onCancel)
-      cancelLatest.current = () => { if (!busy) onCancel() }
+      cancelLatest.current = onCancel
       useEffect(() => {
         const previous = document.activeElement
         const element = dialogRef.current
@@ -1351,7 +1292,7 @@ window.__ModuleLoader__.load({
         h('div', {
           key: 'overlay',
           className: 'dsa-overlay',
-          onPointerDown: (event) => { if (event.target === event.currentTarget) cancelLatest.current() },
+          onPointerDown: (event) => { if (event.target === event.currentTarget) onCancel() },
         }, h('div', {
           ref: dialogRef,
           className: 'dsa-dialog',
@@ -1363,14 +1304,14 @@ window.__ModuleLoader__.load({
         body === undefined ? null : h('div', { className: 'dsa-dialog-body' }, body),
         children ?? null,
         h('div', { className: 'dsa-dialog-actions' },
-          h('button', { ref: cancelRef, type: 'button', className: 'dsa-btn', disabled: busy === true, onClick: () => cancelLatest.current() }, RUNTIME.t('dialog.cancel')),
+          h('button', { ref: cancelRef, type: 'button', className: 'dsa-btn', onClick: onCancel }, RUNTIME.t('dialog.cancel')),
           h('button', {
             ref: confirmRef,
             type: 'button',
             className: 'dsa-btn',
             'data-tone': tone ?? 'primary',
             disabled: busy === true || confirmDisabled === true,
-            onClick: () => { if (!busy && !confirmDisabled) onConfirm() },
+            onClick: onConfirm,
           }, confirmLabel),
         ),
         )),
@@ -1421,7 +1362,12 @@ window.__ModuleLoader__.load({
       return box
     }
 
-    /** Shortest trailing path that distinguishes workspace rows with matching labels. */
+    /**
+     * The blank-session workspace menu: real Workspaces, "Add workspace…", and
+     * the plugin's "No workspace" entry.
+     * @param props - slot owner props plus the standard workspace hook.
+     * @returns the popover, or null while closed.
+     */
     function distinguishingSuffixes(rows) {
       const groups = new Map()
       for (const row of rows) {
@@ -1448,275 +1394,271 @@ window.__ModuleLoader__.load({
       return suffixes
     }
 
-    // The directory-flow holes belong to DSH's picker. Both shipped occupants expose
-    // the same root component and injected backend methods, including the desktop bridge.
-    const DIRECTORY_FLOW = 'workspace.picker.directoryFlow'
-
-    function useDirectoryChooser() {
-      const slots = RUNTIME.ctx?.slots
-      const subscribe = useCallback(listener => slots?.subscribe?.(DIRECTORY_FLOW, listener) ?? noopUnsubscribe, [slots])
-      const snapshot = useCallback(() => (slots?.entriesOfSlot?.(DIRECTORY_FLOW) ?? slots?.entries?.(DIRECTORY_FLOW))?.[0] ?? null, [slots])
-      const provider = useSyncExternalStore(subscribe, snapshot, snapshot)
-      const injected = useMemo(() => provider?.inject?.() ?? {}, [provider])
-      const [active, setActive] = useState(null)
-      const pending = useRef(null)
-      useEffect(() => () => {
-        // A provider can unload independently while its native dialog is pending.
-        pending.current?.finish(null, undefined, false)
-      }, [provider])
-      const choose = useCallback(signal => {
-        if (!provider?.component || pending.current || signal?.aborted) return Promise.resolve(null)
-        return new Promise((resolve, reject) => {
-          const cancel = () => request.finish(null)
-          const request = { provider, finish(path, error, render = true) {
-            if (pending.current !== request) return
-            pending.current = null
-            signal?.removeEventListener('abort', cancel)
-            if (render) setActive(null)
-            if (error !== undefined) reject(new Error(String(error)))
-            else resolve(path)
-          } }
-          pending.current = request
-          signal?.addEventListener('abort', cancel, { once: true })
-          setActive(request)
-        })
-      }, [provider])
-      const element = active && active === pending.current && active.provider === provider ? h(provider.component, {
-        ...injected, open: true, busy: false, onPicked: path => active.finish(path),
-        onCancel: () => active.finish(null), onError: message => active.finish(null, message),
-      }) : null
-      return { available: Boolean(provider?.component), choose, element }
-    }
-
-    const SEARCH_FOLD = { ø: 'o', ł: 'l', đ: 'd', ð: 'd', ı: 'i', ħ: 'h', ŧ: 't' }
-    function foldSearchText(text) {
-      return String(text).normalize('NFKD').replace(/\p{M}/gu, '').normalize('NFKC').toLowerCase()
-        .replace(/[øłđðıħŧ]/gu, char => SEARCH_FOLD[char])
-    }
-
-    function fuzzyTitleScore(words, term) {
-      let best = 0
-      const letters = Array.from(term)
-      for (let i = 0; i < words.length; i++) {
-        if (!words[i].startsWith(letters[0])) continue
-        const tail = Array.from(words.slice(i).join(''))
-        let matched = 0
-        for (let end = 0; end < tail.length; end++) {
-          if (tail[end] !== letters[matched]) continue
-          if (++matched === letters.length) {
-            best = Math.max(best, 2 + Math.min(0.99, letters.length / (end + 1)))
-            break
-          }
-        }
-      }
-      return best
-    }
-
-    // Match every term, summing DSH's prefix, substring, fuzzy-name and path tiers.
-    function searchWorkspaces(rows, query) {
-      const terms = foldSearchText(query).trim().split(/\s+/u).filter(Boolean)
-      if (!terms.length) return rows
-      const matches = []
-      for (const row of rows) {
-        const title = foldSearchText(row.title)
-        const path = foldSearchText(row.path)
-        const boundaries = row.title.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
-          .replace(/([\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Hang}])/gu, ' $1')
-        const words = foldSearchText(boundaries).split(/[^\p{L}\p{N}]+/u).filter(Boolean)
-        let score = 0
-        for (const term of terms) {
-          let hit = title.startsWith(term) ? 4 : title.includes(term) ? 3 : fuzzyTitleScore(words, term)
-          if (!hit && path.includes(term)) hit = 1
-          if (!hit) { score = 0; break }
-          score += hit
-        }
-        if (score) matches.push({ row, score })
-      }
-      return matches.sort((a, b) => b.score - a.score).map(match => match.row)
-    }
-
+    /**
+     * The blank-session workspace menu: real Workspaces, "Add workspace…", and
+     * the plugin's "No workspace" entry.
+     * @param props - slot owner props plus the standard workspace hook.
+     * @returns the popover, or null while closed.
+     */
     function WorkspaceMenu(props) {
       const { open, anchorRef, selectedId, onPick, onClose } = props
-      const [t, locale] = useT()
-      const workspaceT = useMemo(() => RUNTIME.ctx?.locale?.bind?.('workspace'), [locale])
-      const { status, statusError } = useStore()
-      const hostDown = statusError != null
-      const directory = useDirectoryChooser()
+      const [t, active] = useT()
+      const storeState = useStore()
+      const status = storeState.status
+      const hostDown = status === null && storeState.statusError !== null
       const items = props.useWorkspaces(state => state.items)
       const phase = props.useWorkspaces(state => state.phase)
-      const [query, setQuery] = useState('')
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState(null)
       const [activeIndex, setActiveIndex] = useState(0)
       const [anchorEl, setAnchorEl] = useState(null)
       const busyRef = useRef(false)
-      const retry = useRef(null)
-      const ownedIntent = useRef(null)
+      const retryRef = useRef(null)
       const menuRef = useRef(null)
-      const searchRef = useRef(null)
+
       const rows = useMemo(() => {
-        const list = items.filter(workspace => !isScratchWorkspace(workspace.workspaceId)).map(workspace => ({
-          kind: 'workspace', id: String(workspace.workspaceId), path: workspace.path,
-          title: workspace.title === 'default-workspace' ? (workspaceT?.('workspace.defaultName') ?? workspace.title) : (workspace.title || baseName(workspace.path)),
-        }))
+        const list = []
+        for (const workspace of items) {
+          if (isScratchCwd(workspace.path)) continue
+          const title = workspace.title === '' ? baseName(workspace.path) : workspace.title
+          list.push({
+            kind: 'workspace',
+            id: String(workspace.workspaceId),
+            title,
+            path: workspace.path,
+            selected: selectedId !== undefined && String(selectedId) === String(workspace.workspaceId),
+          })
+        }
         const suffixes = distinguishingSuffixes(list)
-        return list.map(row => ({ ...row, suffix: suffixes.get(row.id) }))
-      }, [items, status, workspaceT, locale])
-      const searchable = rows.length > 1
-      const matches = useMemo(() => searchWorkspaces(rows, searchable ? query : ''), [rows, searchable, query])
-      const add = { kind: 'add', id: '::add' }
-      const scratch = { kind: 'scratch', id: '::scratch' }
-      const canAdd = directory.available && typeof RUNTIME.ctx?.get?.('workspaces')?.create === 'function'
-      const canStart = !hostDown && !!status && typeof RUNTIME.ctx?.get?.('uiWorkspace')?.openSession === 'function'
-      const filtering = searchable && query.trim() !== ''
-      const enabled = [...matches, ...(canAdd ? [add] : []), ...(canStart ? [scratch] : [])]
-      const activeRow = enabled[Math.min(activeIndex, enabled.length - 1)]
-      useEffect(() => {
-        if (open && activeRow) document.getElementById?.(`dsa-menu-item-${activeRow.id}`)?.scrollIntoView?.({ block: 'nearest' })
-      }, [open, activeRow?.id])
-      const estimatedHeight = 60 + (Math.min(matches.length, 6) + Number(canAdd) + Number(searchable)) * 33 + (error ? 28 : 0)
+        for (const row of list) row.suffix = suffixes.get(row.id)
+        list.push({ kind: 'add', id: '::add' })
+        list.push({ kind: 'scratch', id: '::scratch', root: status?.root ?? '', home: status?.home })
+        return list
+      }, [items, selectedId, status?.root, status?.home])
+
+      const estimatedHeight = 8 + (rows.length + 1) * 33 + (error === null ? 0 : 26) + 14
       const box = useAnchoredBox(anchorEl, open === true, estimatedHeight, 336, onClose)
 
       useEffect(() => {
-        setAnchorEl(open ? (anchorRef?.current ?? null) : null)
-        if (!open) return undefined
-        setQuery('')
+        setAnchorEl(open === true ? (anchorRef?.current ?? null) : null)
+      }, [open, anchorRef])
+
+      useEffect(() => {
+        if (open !== true) return undefined
         setActiveIndex(0)
         setError(null)
-        setBusy(false)
-        busyRef.current = false
-        retry.current = null
-        return () => {
-          ownedIntent.current?.cancel()
-          ownedIntent.current = null
-          busyRef.current = false
-        }
-      }, [open, anchorRef])
-      useEffect(() => {
-        if (!open || !anchorEl) return undefined
-        const timer = setTimeout(() => {
-          const touch = window.matchMedia?.('(pointer: coarse)')?.matches
-          const target = searchable && !touch ? searchRef.current : menuRef.current
-          target?.focus?.()
-        }, 0)
+        retryRef.current = null
+        const timer = setTimeout(() => { menuRef.current?.focus?.() }, 0)
         return () => clearTimeout(timer)
-      }, [open, anchorEl, searchable])
+      }, [open])
+
       useEffect(() => {
-        if (!open) return undefined
-        const outside = event => {
-          if (busyRef.current || menuRef.current?.contains(event.target) || anchorRef?.current?.contains?.(event.target)) return
+        if (open !== true) return undefined
+        const onDown = (event) => {
+          if (busyRef.current) return
+          const target = event.target
+          if (menuRef.current?.contains(target)) return
+          if (anchorRef?.current?.contains?.(target) === true) return
           onClose()
         }
-        document.addEventListener('pointerdown', outside, true)
-        return () => document.removeEventListener('pointerdown', outside, true)
+        document.addEventListener('pointerdown', onDown, true)
+        return () => document.removeEventListener('pointerdown', onDown, true)
       }, [open, anchorRef, onClose])
 
-      const choose = async (row, receipt) => {
-        if (!row || busyRef.current) return
-        if (row.kind === 'scratch' && (!canStart || store.get().statusError != null)) return
-        if (row.kind === 'add' && !canAdd) return
+      /**
+       * Run one menu row: a workspace pick, the directory flow, or a scratch
+       * conversation. Failures stay in the menu with the failing row kept for
+       * the retry, so retrying never performs a different action.
+       */
+      const choose = useCallback(async (row) => {
+        if (busyRef.current || row === undefined) return
+        const ctx = RUNTIME.ctx
         if (row.kind === 'workspace') {
-          RUNTIME.cancelNavigation?.()
           void RUNTIME.rememberPick('workspace')
           onClose()
           onPick(row.id)
           return
         }
-        const intent = RUNTIME.beginNavigation()
-        ownedIntent.current = intent
-        const requestKey = receipt ?? requestId()
         busyRef.current = true
         setBusy(true)
         setError(null)
         try {
           if (row.kind === 'add') {
-            const path = await directory.choose(intent.signal)
-            if (!path || intent.signal.aborted) return
-            const view = await RUNTIME.ctx.get('workspaces').create({ path })
-            if (intent.signal.aborted) return
+            const ui = ctx.get('uiWorkspace')
+            const workspaces = ctx.get('workspaces')
+            if (!ui || !workspaces) throw new Error(t('menu.hostUnavailable'))
+            const path = await ui.pickDirectory()
+            if (path === null || path === undefined) return
+            const view = await workspaces.create({ path })
             void RUNTIME.rememberPick('workspace')
             onClose()
             onPick(String(view.workspaceId))
-          } else {
-            const result = await RUNTIME.startScratch(locale, requestKey, intent)
-            if (result && ownedIntent.current === intent) onClose()
+            return
           }
+          // Navigate before dismissing: a failed open must stay visible.
+          await RUNTIME.startScratch(active)
+          onClose()
         } catch (cause) {
-          if (!intent.signal.aborted && ownedIntent.current === intent) {
-            retry.current = { row, receipt: requestKey }
-            setError(messageOf(cause))
-          }
+          retryRef.current = row
+          setError(messageOf(cause))
         } finally {
-          intent.finish()
-          if (ownedIntent.current === intent) {
-            ownedIntent.current = null
-            busyRef.current = false
-            setBusy(false)
-          }
+          busyRef.current = false
+          setBusy(false)
         }
-      }
+      }, [active, onClose, onPick, t])
+
+      const enabledRows = rows
+
       useEffect(() => {
-        if (!open) return undefined
-        const onKey = event => {
-          if (busyRef.current || event.isComposing) return
-          if (event.target?.closest?.('.dsa-menu-retry')) return
-          const inSearch = event.target === searchRef.current && !!searchRef.current
-          if (event.key === 'Escape' || event.key === 'Tab') {
-            if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); anchorRef?.current?.focus?.() }
+        if (open !== true) return undefined
+        const onKey = (event) => {
+          if (event.key === 'Escape') {
+            if (busyRef.current) return
+            event.preventDefault()
+            event.stopPropagation()
             onClose()
+            anchorRef?.current?.focus?.()
+            return
+          }
+          if (event.key === 'Tab') {
+            if (!busyRef.current) onClose()
+            return
+          }
+          if (event.key === 'ArrowDown') {
+            event.preventDefault()
+            setActiveIndex(index => (index + 1) % enabledRows.length)
+            return
+          }
+          if (event.key === 'ArrowUp') {
+            event.preventDefault()
+            setActiveIndex(index => (index - 1 + enabledRows.length) % enabledRows.length)
+            return
+          }
+          if (event.key === 'Home') {
+            event.preventDefault()
+            setActiveIndex(0)
+            return
+          }
+          if (event.key === 'End') {
+            event.preventDefault()
+            setActiveIndex(enabledRows.length - 1)
             return
           }
           if (event.key === 'Enter') {
             event.preventDefault()
-            // A query without matches cannot run a footer command by accident.
-            if (!inSearch || !filtering || matches.length) void choose(activeRow)
-            return
-          }
-          if (!enabled.length) return
-          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-            event.preventDefault()
-            const step = event.key === 'ArrowDown' ? 1 : -1
-            setActiveIndex(index => (Math.min(index, enabled.length - 1) + step + enabled.length) % enabled.length)
-          } else if (!inSearch && (event.key === 'Home' || event.key === 'End')) {
-            event.preventDefault()
-            setActiveIndex(event.key === 'Home' ? 0 : enabled.length - 1)
+            void choose(enabledRows[activeIndex])
           }
         }
         document.addEventListener('keydown', onKey, true)
         return () => document.removeEventListener('keydown', onKey, true)
-      }, [open, activeRow, enabled.length, filtering, matches.length, choose, onClose, anchorRef])
+      }, [open, activeIndex, enabledRows, choose, onClose, anchorRef])
 
-      if (!open || !box) return directory.element
-      const button = (row, label, icon, trailing, disabled = false) => {
-        const index = enabled.findIndex(item => item.id === row.id)
-        return h('button', {
-          key: row.id, id: `dsa-menu-item-${row.id}`, type: 'button', role: 'menuitem', className: 'dsa-menu-item',
-          title: row.path ?? (disabled && hostDown ? t('menu.hostDown') : undefined), disabled: busy || disabled,
-          'data-active': activeRow?.id === row.id ? 'true' : undefined,
-          onPointerEnter: () => { if (index >= 0) setActiveIndex(index) }, onClick: () => { void choose(row) },
-        }, h(icon, { size: 16 }), h('span', { className: 'dsa-menu-title' }, label), trailing)
+      if (open !== true || box === null) return null
+
+      const itemId = index => `dsa-menu-item-${index}`
+      const body = []
+      const scratchIndex = rows.findIndex(row => row.kind === 'scratch')
+      const scratchAvailable = hostDown !== true
+      const activeId = enabledRows.length === 0 ? undefined : itemId(Math.min(activeIndex, enabledRows.length - 1))
+
+      if (phase !== 'ready' && items.length === 0) {
+        body.push(h('div', { key: 'loading', className: 'dsa-menu-label' }, t('menu.loading')))
       }
-      const searchLabel = workspaceT?.('picker.search') ?? t('menu.search')
-      const popup = h('div', { className: 'dsa-menu-root', style: { top: box.top, left: box.left } },
-        h('div', { ref: menuRef, tabIndex: -1, className: 'dsa-menu', role: 'menu', 'aria-label': t('menu.section'),
-          'aria-activedescendant': activeRow ? `dsa-menu-item-${activeRow.id}` : undefined, style: { width: 'min(336px, calc(100vw - 16px))' } },
-          h('div', { className: 'dsa-menu-label' }, t('menu.section')),
-          searchable ? h('input', { ref: searchRef, type: 'search', className: 'dsa-menu-search', value: query,
-            placeholder: searchLabel, 'aria-label': searchLabel, onChange: event => { setQuery(event.target.value); setActiveIndex(0) } }) : null,
-          h('div', { className: 'dsa-menu-body' }, ...matches.map(row => button(row, row.title, IconFolder, h(React.Fragment, null,
-            row.suffix ? h('span', { className: 'dsa-menu-path' }, row.suffix) : null,
-            String(selectedId) === row.id ? h(IconCheck, { size: 16 }) : null)))),
-            !matches.length ? h('div', { className: 'dsa-menu-label' }, phase !== 'ready' ? t('menu.loading') : filtering ? (workspaceT?.('picker.noResults') ?? t('menu.noResults')) : t('menu.empty')) : null,
-          h('div', { className: 'dsa-menu-sep' }),
-          canAdd ? button(add, t('menu.add'), IconPlus) : null,
-          button(scratch, busy && !directory.element ? t('menu.preparing') : t('menu.scratch'), IconSpark,
-            canStart && status.root ? h('span', { className: 'dsa-menu-path' }, shortPath(status.root, status.home)) : null, !canStart),
-          hostDown ? h('div', { className: 'dsa-menu-error' }, t('menu.hostDown')) : null,
-          error ? h('div', { className: 'dsa-menu-error' }, error, h('button', { type: 'button', className: 'dsa-menu-retry',
-            disabled: busy || (retry.current?.row.kind === 'scratch' && !canStart), onClick: () => void choose(retry.current?.row, retry.current?.receipt) }, t('menu.retry'))) : null,
+      let workspaceCount = 0
+      rows.forEach((row, index) => {
+        if (row.kind !== 'workspace') return
+        workspaceCount += 1
+        body.push(h('button', {
+          key: row.id,
+          id: itemId(index),
+          type: 'button',
+          role: 'menuitem',
+          className: 'dsa-menu-item',
+          title: row.path,
+          'data-active': index === activeIndex ? 'true' : undefined,
+          disabled: busy,
+          onPointerEnter: () => setActiveIndex(index),
+          onClick: () => { void choose(row) },
+        },
+        h(IconFolder, { size: 16, key: 'i' }),
+        h('span', { key: 't', className: 'dsa-menu-title' }, row.title),
+        row.suffix === undefined
+          ? null
+          : h('span', { key: 's', className: 'dsa-menu-path' }, row.suffix),
+        row.selected ? h('span', { key: 'c', className: 'dsa-menu-check' }, h(IconCheck, { size: 16 })) : null,
         ))
-      return h(React.Fragment, null, directory.element, directory.element ? null : ReactDOM.createPortal(
-        h(React.Fragment, null, h('style', null, MENU_CSS), popup), document.body))
+      })
+      if (workspaceCount === 0 && phase === 'ready') {
+        body.push(h('div', { key: 'empty', className: 'dsa-menu-label' }, t('menu.empty')))
+      }
+
+      const footer = []
+      footer.push(h('div', { key: 'sep', className: 'dsa-menu-sep' }))
+      footer.push(h('button', {
+        key: 'add',
+        id: itemId(rows.length - 2),
+        type: 'button',
+        role: 'menuitem',
+        className: 'dsa-menu-item',
+        'data-active': rows.length - 2 === activeIndex ? 'true' : undefined,
+        disabled: busy,
+        onPointerEnter: () => setActiveIndex(rows.length - 2),
+        onClick: () => { void choose(rows[rows.length - 2]) },
+      }, h(IconPlus, { size: 16, key: 'i' }), h('span', { key: 't', className: 'dsa-menu-title' }, t('menu.add'))))
+      footer.push(h('button', {
+        key: 'scratch',
+        id: itemId(scratchIndex),
+        type: 'button',
+        role: 'menuitem',
+        className: 'dsa-menu-item',
+        'data-active': scratchIndex === activeIndex ? 'true' : undefined,
+        disabled: busy || !scratchAvailable,
+        title: hostDown ? t('menu.hostDown') : undefined,
+        onPointerEnter: () => setActiveIndex(scratchIndex),
+        onClick: () => { void choose(rows[scratchIndex]) },
+      },
+      h(IconSpark, { size: 16, key: 'i' }),
+      h('span', { key: 't', className: 'dsa-menu-title' }, busy ? t('menu.preparing') : t('menu.scratch')),
+      scratchAvailable && rows[scratchIndex].root !== ''
+        ? h('span', { key: 'p', className: 'dsa-menu-path' }, shortPath(rows[scratchIndex].root, rows[scratchIndex].home))
+        : null,
+      ))
+
+      return ReactDOM.createPortal(h(React.Fragment, null,
+        h('style', { key: 'style' }, MENU_CSS),
+        h('div', {
+          key: 'root',
+          className: 'dsa-menu-root',
+          style: { top: `${box.top}px`, left: `${box.left}px` },
+        }, h('div', {
+          ref: menuRef,
+          tabIndex: -1,
+          className: 'dsa-menu',
+          role: 'menu',
+          'aria-label': t('menu.section'),
+          'aria-activedescendant': activeId,
+          style: { width: '336px' },
+        },
+        h('div', { className: 'dsa-menu-label' }, t('menu.section')),
+        h('div', { className: 'dsa-menu-body' }, ...body),
+        ...footer,
+        hostDown
+          ? h('div', { key: 'down', className: 'dsa-menu-error' }, h('span', { className: 'dsa-grow' }, t('menu.hostDown')))
+          : null,
+        error === null
+          ? null
+          : h('div', { key: 'err', className: 'dsa-menu-error' },
+            h('span', { key: 'm', className: 'dsa-grow' }, error),
+            h('button', {
+              key: 'r',
+              type: 'button',
+              className: 'dsa-menu-retry',
+              disabled: busy,
+              onClick: () => { setError(null); void choose(retryRef.current ?? rows[scratchIndex]) },
+            }, t('menu.retry')),
+          ),
+        )),
+      ), document.body)
     }
 
     /**
@@ -1726,29 +1668,28 @@ window.__ModuleLoader__.load({
      * @param timeoutMs - upper bound.
      * @returns resolution once seen or timed out.
      */
-    function waitForWorkspace(sessionId, signal, timeoutMs = 2500) {
-      const list = RUNTIME.ctx?.get?.('workspaces')?.list
-      if (!list || signal.aborted) return Promise.resolve()
-      return new Promise(resolve => {
-        let unsubscribe
-        let timer
-        let done = false
+    function waitForWorkspace(sessionId, timeoutMs = 2500) {
+      const ctx = RUNTIME.ctx
+      const workspaces = ctx?.get?.('workspaces')
+      if (!workspaces?.list) return Promise.resolve()
+      return new Promise((resolve) => {
+        let unsubscribe = null
+        let timer = null
+        let finished = false
         const finish = () => {
-          if (done) return
-          done = true
-          clearTimeout(timer)
-          unsubscribe?.()
-          signal.removeEventListener('abort', finish)
+          if (finished) return
+          finished = true
+          if (timer !== null) clearTimeout(timer)
+          if (unsubscribe !== null) unsubscribe()
           resolve()
         }
         const check = () => {
-          if (list.getSnapshot()?.items?.some(item => item.sessionIds?.includes(sessionId))) finish()
+          const snapshot = workspaces.list.getSnapshot()
+          if ((snapshot?.items ?? []).some(item => (item.sessionIds ?? []).includes(sessionId))) finish()
         }
-        signal.addEventListener('abort', finish, { once: true })
         timer = setTimeout(finish, timeoutMs)
-        unsubscribe = list.subscribe(check)
-        if (done) unsubscribe?.()
-        else check()
+        unsubscribe = workspaces.list.subscribe(check)
+        check()
       })
     }
 
@@ -1760,8 +1701,10 @@ window.__ModuleLoader__.load({
      * @returns true when that workspace's folder is a scratch folder.
      */
     function isScratchWorkspace(workspaceId) {
-      return (store.get().status?.staged ?? []).some(entry => String(entry.workspaceId) === String(workspaceId))
-        || RUNTIME.preparedWorkspaces?.has(String(workspaceId)) === true
+      const workspaces = RUNTIME.ctx?.get?.('workspaces')
+      const row = (workspaces?.list?.getSnapshot?.()?.items ?? [])
+        .find(item => String(item.workspaceId) === String(workspaceId))
+      return row !== undefined && isScratchCwd(row.path)
     }
 
     /**
@@ -1775,43 +1718,75 @@ window.__ModuleLoader__.load({
      * @returns a disposer restoring the original method.
      */
     function installNewSessionDefault(navigation) {
-      const original = navigation?.startSession
-      if (typeof original !== 'function') return noopUnsubscribe
-      const descriptor = Object.getOwnPropertyDescriptor(navigation, 'startSession')
-      let starting = null
-      const wrapped = function startSession(workspaceId, options) {
-        const { status, statusError } = store.get()
-        const explicit = workspaceId != null
-        const scratch = explicit && isScratchWorkspace(workspaceId)
-        const native = () => {
-          RUNTIME.cancelNavigation?.()
-          if (explicit && !scratch && !statusError) void RUNTIME.rememberPick('workspace')
-          return original.call(this, workspaceId, options)
-        }
-        if (!status || statusError || options !== undefined || status.config?.pickerEntry === false
-          || status.config?.rememberPick === false || (explicit && !scratch)) return native()
-        const current = currentWorkspace()
-        if (!explicit && (current ? !current.scratch : status.lastPick !== 'scratch')) return native()
-        if (starting && !starting.signal.aborted) return
-        const intent = RUNTIME.beginNavigation()
-        starting = intent
+      if (navigation === null || typeof navigation !== 'object') return () => {}
+      const original = navigation.startSession
+      if (typeof original !== 'function') return () => {}
+      let starting = false
+
+      /**
+       * Run the scratch flow for one intercepted click.
+       * @returns undefined, matching `startSession`'s void contract.
+       */
+      const beginScratch = () => {
+        starting = true
         const locale = RUNTIME.ctx?.locale?.getSnapshot?.()?.active ?? 'en'
-        void RUNTIME.startScratch(locale, requestId(), intent).catch(error => {
-          if (!intent.signal.aborted) {
-            console.warn('session-autospace: scratch start failed, using the normal New Session:', error)
-            original.call(navigation)
-          }
-        }).finally(() => {
-          intent.finish()
-          if (starting === intent) starting = null
-        })
+        void RUNTIME.startScratch(locale).catch((error) => {
+          console.warn('session-autospace: scratch start failed, using the normal New Session:', error)
+          original.call(navigation)
+        }).finally(() => { starting = false })
+        return undefined
       }
-      try { navigation.startSession = wrapped } catch { return noopUnsubscribe }
+
+      const wrapped = function startSession(workspaceId, options) {
+        try {
+          const explicit = workspaceId !== undefined && workspaceId !== null
+          if (explicit) {
+            const scratch = typeof RUNTIME.startScratch === 'function' && isScratchWorkspace(workspaceId)
+            if (scratch && options === undefined) {
+              const status = store.get().status
+              const config = status?.config
+              const enabled = status !== null && status !== undefined
+                && (config === undefined || (config.pickerEntry !== false && config.rememberPick !== false))
+              if (enabled) return starting ? undefined : beginScratch()
+            }
+            if (!scratch) void RUNTIME.rememberPick('workspace')
+            return original.call(this, workspaceId, options)
+          }
+          if (options !== undefined) return original.call(this, workspaceId, options)
+          if (starting) return undefined
+          const status = store.get().status
+          if (status === null || status === undefined) return original.call(this, workspaceId, options)
+          const config = status.config
+          if (config !== undefined && (config.pickerEntry === false || config.rememberPick === false)) {
+            return original.call(this, workspaceId, options)
+          }
+          if (typeof RUNTIME.startScratch !== 'function') return original.call(this, workspaceId, options)
+          const current = currentWorkspace()
+          if (current !== undefined && current.scratch !== true) return original.call(this, workspaceId, options)
+          if (current === undefined && status.lastPick !== 'scratch') return original.call(this, workspaceId, options)
+          return beginScratch()
+        } catch (error) {
+          starting = false
+          console.warn('session-autospace: New Session default fell through:', error)
+          return original.call(navigation, workspaceId, options)
+        }
+      }
+      try {
+        if (typeof Object.isExtensible === 'function' && !Object.isExtensible(navigation)) return () => {}
+        navigation.startSession = wrapped
+      } catch {
+        return () => {}
+      }
       return () => {
-        starting?.cancel()
-        if (Object.getOwnPropertyDescriptor(navigation, 'startSession')?.value !== wrapped) return
-        if (descriptor) Object.defineProperty(navigation, 'startSession', descriptor)
-        else delete navigation.startSession
+        // `navigation` is the service proxy: the own property landed on the
+        // service object, so drop it and let the prototype method show again.
+        const own = Object.getOwnPropertyDescriptor(navigation, 'startSession')
+        if (own === undefined || own.value !== wrapped) return
+        try {
+          delete navigation.startSession
+        } catch {
+          navigation.startSession = original
+        }
       }
     }
 
@@ -1860,16 +1835,14 @@ window.__ModuleLoader__.load({
     function buildRows(sessions, workspacesState, inventory, root) {
       const archived = new Set((workspacesState?.archivedSessionIds ?? []).map(String))
       const pinned = new Set((workspacesState?.pinnedSessionIds ?? []).map(String))
-      if (!inventory || !root || trimPath(inventory.root) !== trimPath(root)) return []
-      const managed = Array.isArray(inventory.managedSessionIds) ? new Set(inventory.managedSessionIds) : null
-      const folders = new Map((inventory.folders ?? []).map(folder => [String(folder.id), folder]))
+      const folders = new Map((inventory?.folders ?? []).map(folder => [String(folder.id), folder]))
       const byId = sessions?.byId ?? {}
       const ids = Array.isArray(sessions?.ids) ? sessions.ids : Object.keys(byId)
       const rows = []
       for (const id of ids) {
         const summary = byId[id]
         if (summary === undefined) continue
-        if (managed ? !managed.has(id) : !isScratchCwd(summary.cwd, root, id)) continue
+        if (!isScratchCwd(summary.cwd, root)) continue
         const folder = folders.get(String(id))
         rows.push({
           id: String(id),
@@ -1979,10 +1952,10 @@ window.__ModuleLoader__.load({
       }, [])
       if (box === null) return null
       const missingFolder = row.exists === false
-      const keepFolder = trashOnDelete === false || trashAvailable === false
+      const trashBlocked = trashAvailable === false
       const trashTitle = trashAvailable === false ? t('trash.unavailable') : undefined
       const items = [
-        { id: 'open', label: t('action.open'), icon: IconExternal, disabled: row.archived, title: row.archived ? t('action.openArchived') : undefined },
+        { id: 'open', label: t('action.open'), icon: IconExternal },
         { id: 'rename', label: t('action.rename'), icon: IconPencil },
         {
           id: row.pinned ? 'unpin' : 'pin',
@@ -2003,10 +1976,11 @@ window.__ModuleLoader__.load({
         {
           id: 'trash',
           label: row.running && !row.archived
-            ? t(keepFolder ? 'action.trashKeepRunning' : 'action.trashRunning')
-            : t(keepFolder ? 'action.trashKeep' : 'action.trash'),
+            ? t(trashOnDelete === false ? 'action.trashKeepRunning' : 'action.trashRunning')
+            : t(trashOnDelete === false ? 'action.trashKeep' : 'action.trash'),
           icon: IconTrash,
           tone: 'danger',
+          disabled: trashBlocked,
           title: trashTitle,
         },
       ]
@@ -2027,7 +2001,7 @@ window.__ModuleLoader__.load({
           'data-tone': item.tone,
           disabled: item.disabled === true,
           title: item.title,
-          onClick: () => { if (!item.disabled) onSelect(item.id) },
+          onClick: () => { onSelect(item.id) },
         }, h(item.icon, { size: 16, key: 'i' }), h('span', { key: 'l' }, item.label)))),
       ), document.body)
     }
@@ -2063,21 +2037,12 @@ window.__ModuleLoader__.load({
       const root = status?.root
       const config = status?.config
       const hostDown = state.statusError !== null
-      const trashAvailable = status?.caps?.trash !== false
-      const keepFolder = config?.trashOnDelete === false || !trashAvailable
+      const trashAvailable = config?.trashOnDelete === false || status?.caps?.trash !== false
       // Without the workspace registry the manager could not archive, pin, or
       // trash anything; show the rest of the section instead of dead buttons.
       const managerAvailable = status?.caps?.workspaceRegistry !== false
-      const managerVisible = Boolean(root && managerAvailable && config?.management !== false)
-      const directory = useDirectoryChooser()
-      const mounted = useRef(true)
-      const generation = RUNTIME.generation
-      const editable = useCallback(() => mounted.current && generation === RUNTIME.generation
-        && root === store.get().status?.root && canEditConfig(), [generation, root])
-      const configDisabled = !editable()
 
       const [draftRoot, setDraftRoot] = useState(null)
-      const pathEditVersion = useRef(0)
       const [pathMessage, setPathMessage] = useState(null)
       const [draftProbe, setDraftProbe] = useState(null)
       const [pathError, setPathError] = useState(null)
@@ -2086,35 +2051,22 @@ window.__ModuleLoader__.load({
       const [filter, setFilter] = useState('unarchived')
       const [sort, setSort] = useState('updated')
       const [selected, setSelected] = useState(() => new Set())
-      const [currentDialog, setDialog] = useState(null)
-      const dialog = currentDialog?.root === root ? currentDialog : null
+      const [dialog, setDialog] = useState(null)
       const [dialogBusy, setDialogBusy] = useState(false)
-      const dialogInFlight = useRef(false)
       const [menuFor, setMenuFor] = useState(null)
       const [maintenanceNote, setMaintenanceNote] = useState(null)
       const [busyAction, setBusyAction] = useState(false)
 
       useEffect(() => {
-        mounted.current = true
         void refreshStatus()
-        return () => { mounted.current = false }
+        void refreshInventory()
       }, [])
 
-      const sizes = sort === 'size'
-      const reloadInventory = useCallback((fresh = false) => {
-        if (mounted.current && generation === RUNTIME.generation && root === store.get().status?.root
-            && managerVisible && document.visibilityState !== 'hidden') {
-          void refreshInventory(fresh, sizes)
-        }
-      }, [generation, managerVisible, root, sizes])
-
       useEffect(() => {
-        if (!managerVisible || hostDown) return undefined
-        reloadInventory()
-        const visible = () => reloadInventory()
-        document.addEventListener('visibilitychange', visible)
-        return () => document.removeEventListener('visibilitychange', visible)
-      }, [managerVisible, hostDown, root, reloadInventory])
+        if (config === undefined) return
+        setDraftRoot(current => (current === null ? config.workspaceRoot : current))
+        setHoursDraft(current => (current === null ? String(config.autoReclaimHours) : current))
+      }, [config?.workspaceRoot, config?.autoReclaimHours])
 
       // The label lives on the row model so search, sorting, and the dialog
       // title all agree, and no path is left undefined for a blank session.
@@ -2123,21 +2075,6 @@ window.__ModuleLoader__.load({
         [sessions, workspacesState, inventory, status?.root, t],
       )
 
-      // Recheck the latest snapshots at dispatch, including between bulk requests.
-      const canManage = useCallback((id, orphan = false) => {
-        const live = store.get()
-        if (!mounted.current || generation !== RUNTIME.generation || !root || live.status?.root !== root
-            || live.statusError || live.inventoryError || live.saving || live.inventory?.root !== root
-            || live.status.config?.management === false || live.status.caps?.workspaceRegistry === false) return false
-        if (id === undefined) return true
-        if (orphan) return live.inventory.orphans?.includes(id) === true
-        const summary = ctx?.sessions?.list?.getSnapshot?.()?.byId?.[id]
-        if (!summary) return false
-        const managed = live.inventory.managedSessionIds
-        return Array.isArray(managed) ? managed.includes(id) : isScratchCwd(summary.cwd, root, id)
-      }, [ctx, generation, root])
-      const managerDisabled = !canManage()
-      const menuRow = menuFor?.root === root && !managerDisabled ? rows.find(row => row.id === menuFor.id) : null
       const searchTerm = useDebounced(query.trim().toLowerCase(), 220)
 
       const visible = useMemo(() => {
@@ -2153,15 +2090,12 @@ window.__ModuleLoader__.load({
 
       const groups = useMemo(() => groupRows(visible, t), [visible, t])
 
-      const measured = rows.filter(row => Number.isFinite(row.folder?.bytes))
-      const totalBytes = measured.reduce((sum, row) => sum + row.folder.bytes, 0)
-      const partialSize = rows.some(row => row.exists !== false && (!Number.isFinite(row.folder?.bytes) || row.folder.complete === false))
+      const totalBytes = useMemo(() => rows.reduce((sum, row) => sum + (row.folder?.bytes ?? 0), 0), [rows])
       const blankCount = useMemo(() => rows.filter(row => row.blank && !row.archived).length, [rows])
       const missingCount = useMemo(() => rows.filter(row => row.exists === false).length, [rows])
 
       const reclaimHours = config?.autoReclaimHours ?? 24
-      const manualHours = reclaimHours > 0 ? reclaimHours : 24
-      const thresholdMs = manualHours * 3_600_000
+      const thresholdMs = (reclaimHours > 0 ? reclaimHours : 24) * 3_600_000
       const reclaimIds = useMemo(
         () => rows.filter(row => row.blank && !row.archived && Date.now() - row.updatedAt > thresholdMs).map(row => row.id).slice(0, MAX_BULK),
         [rows, thresholdMs],
@@ -2175,20 +2109,15 @@ window.__ModuleLoader__.load({
        * @returns true when the Host reports the new values.
        */
       const applyPatch = useCallback(async (patch) => {
-        if (!editable()) return false
         const ok = await saveConfig(patch)
-        if (ok && editable()) notify(t('toast.done'))
+        if (ok) notify(t('toast.done'))
         return ok
-      }, [editable, t])
+      }, [t])
 
       /** Commit the working-path input. */
-      const commitPath = useCallback(async (input = draftRoot ?? config?.workspaceRoot ?? '') => {
-        if (!editable()) return
-        pathEditVersion.current += 1
-        const value = input.trim()
-        const absolute = value.startsWith('/') || value.startsWith('~/')
-          || /^[a-z]:[\\/]/i.test(value) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(value)
-        if (value !== '' && !absolute) {
+      const commitPath = useCallback(async () => {
+        const value = (draftRoot ?? '').trim()
+        if (value !== '' && !value.startsWith('/') && !value.startsWith('~/')) {
           setPathError(t('path.invalid'))
           return
         }
@@ -2198,46 +2127,53 @@ window.__ModuleLoader__.load({
           return
         }
         setPathMessage(t('path.saving'))
-        const landed = await saveConfig({ workspaceRoot: value })
-        if (!mounted.current || generation !== RUNTIME.generation) return
+        try {
+          await request('/config', { patch: { workspaceRoot: value } })
+        } catch {
+          // A config write restarts the plugin, so the response may be lost.
+        }
+        const landed = await waitForConfig({ workspaceRoot: value }, 6000)
+        await refreshInventory(true)
+        const fresh = await refreshStatus()
         if (landed) {
-          setDraftRoot(null)
           setPathMessage(t('path.saved'))
           notify(t('path.saved'))
         } else {
           setPathMessage(null)
-          const reason = store.get().configError?.message ?? ''
+          const reason = store.get().configError?.message ?? fresh?.rootError?.message ?? ''
           setPathError(`${t('path.createFailed')}. ${reason}`.trim())
         }
-      }, [config?.workspaceRoot, draftRoot, editable, generation, t])
+      }, [config?.workspaceRoot, draftRoot, t])
 
       /** Pick a directory for the working path. */
       const choosePath = useCallback(async () => {
-        if (!editable() || !directory.available) return
-        const version = ++pathEditVersion.current
+        const ui = RUNTIME.ctx?.get?.('uiWorkspace')
+        if (!ui || typeof ui.pickDirectory !== 'function') {
+          setPathError(t('menu.hostUnavailable'))
+          return
+        }
         try {
-          const picked = await directory.choose()
-          if (picked != null && editable() && version === pathEditVersion.current) {
+          const picked = await ui.pickDirectory()
+          if (picked !== null && picked !== undefined) {
             setDraftRoot(picked)
             setPathError(null)
             setPathMessage(null)
           }
         } catch (error) {
-          if (editable() && version === pathEditVersion.current) setPathError(messageOf(error))
+          setPathError(messageOf(error))
         }
-      }, [directory, editable])
+      }, [t])
 
       // Probe a candidate the user typed: existence, writability, and whether
       // project instructions above it would apply to every conversation.
       useEffect(() => {
         const value = (draftRoot ?? '').trim()
-        if (configDisabled || value === '' || value === (config?.workspaceRoot ?? '')) {
+        if (value === '' || value === (config?.workspaceRoot ?? '')) {
           setDraftProbe(null)
           return undefined
         }
         let cancelled = false
         const timer = setTimeout(() => {
-          if (!editable()) return
           void request('/probe', { path: value })
             .then((value) => { if (!cancelled) setDraftProbe(value) })
             .catch((error) => { if (!cancelled) setDraftProbe({ error: messageOf(error) }) })
@@ -2246,7 +2182,7 @@ window.__ModuleLoader__.load({
           cancelled = true
           clearTimeout(timer)
         }
-      }, [draftRoot, config?.workspaceRoot, configDisabled, editable])
+      }, [draftRoot, config?.workspaceRoot])
 
       /** Reveal the effective working path in the desktop file manager. */
       const revealRoot = useCallback(async () => {
@@ -2264,16 +2200,14 @@ window.__ModuleLoader__.load({
        * @param next - requested value.
        */
       const toggleFeature = useCallback(async (key, next) => {
-        if (!editable()) return
         setBusyAction(true)
         await applyPatch({ [key]: next })
         setBusyAction(false)
-      }, [applyPatch, editable])
+      }, [applyPatch])
 
       /** Commit the reclaim threshold. */
       const commitHours = useCallback(async () => {
-        if (!editable() || hoursDraft === null) return
-        const raw = String(hoursDraft).trim()
+        const raw = String(hoursDraft ?? '').trim()
         const parsed = raw === '' ? NaN : Number(raw)
         if (!Number.isFinite(parsed) || parsed < 0 || parsed > 8760) {
           setHoursDraft(String(config?.autoReclaimHours ?? 24))
@@ -2281,107 +2215,86 @@ window.__ModuleLoader__.load({
         }
         if (Math.round(parsed) === config?.autoReclaimHours) return
         setBusyAction(true)
-        if (await applyPatch({ autoReclaimHours: Math.round(parsed) })) setHoursDraft(null)
+        await applyPatch({ autoReclaimHours: Math.round(parsed) })
         setBusyAction(false)
-      }, [applyPatch, config?.autoReclaimHours, editable, hoursDraft])
+      }, [applyPatch, config?.autoReclaimHours, hoursDraft])
 
       /** Report what a delete did: archived, folder moved, or folder kept. */
       const reportDelete = useCallback((result) => {
         if (result === undefined) return
         if (result.trashed === true || result.alreadyGone === true) { notify(t('toast.done')); return }
         if (result.activityPending === true) { notify(t('toast.stopPending')); return }
-        if (typeof result.trashError === 'string') { notify(t('toast.trashLeft', { reason: result.trashError })); return }
-        if (result.kept === true) {
-          const message = { shared: 'toast.trashShared', unverified: 'toast.trashUnverified' }[result.reason]
-          notify(t(message ?? 'toast.trashSkipped'))
-          return
-        }
+        if (result.kept === true) { notify(t('toast.trashSkipped')); return }
+        if (typeof result.trashError === 'string') notify(t('toast.trashLeft', { reason: result.trashError }))
       }, [t])
-
-      const reportMaintenance = useCallback((result) => {
-        if (!canManage()) return
-        const summary = [t('maintain.result', { changed: result.changed.length, skipped: result.skipped.length })]
-        if (result.partial?.length) summary.push(t('maintain.partial', { n: result.partial.length }))
-        const first = result.details?.[0]
-        if (first?.trashError || first?.message) summary.push(first.trashError || first.message)
-        else if (first?.activityPending) summary.push(t('toast.stopPending'))
-        setMaintenanceNote(summary.join(' · '))
-      }, [canManage, t])
 
       /** Run one bulk session operation, reporting partial failures. */
       const runBulk = useCallback(async (ids, op, options) => {
-        if (!canManage() || ids.length === 0) return
+        if (ids.length === 0) return
         setBusyAction(true)
         let failed = 0
-        const completed = new Set()
+        const failedIds = []
         const active = []
         try {
           for (const id of ids) {
-            if (!canManage()) return
-            if (!canManage(id)) { failed += 1; continue }
             try {
               await RUNTIME.op(id, op, undefined, options)
-              completed.add(id)
             } catch (error) {
-              if (op === 'archive' && !options?.stop && isSessionRunningError(error)) active.push(id)
-              else failed += 1
+              if (op === 'archive' && isSessionRunningError(error)) active.push(id)
+              else { failed += 1; failedIds.push(id) }
             }
           }
-          if (!canManage()) return
-          setSelected(current => new Set([...current].filter(id => !completed.has(id))))
-          if (active.length > 0) setDialog({ root, kind: 'bulkArchiveRunning', ids: active })
+          if (active.length > 0) {
+            setSelected(new Set([...active, ...failedIds]))
+            setDialog({ kind: 'bulkArchiveRunning', ids: active })
+          } else if (failed === 0) setSelected(new Set())
           if (failed > 0) notify(t('bulk.partial', { failed, total: ids.length }))
           else if (active.length === 0) notify(t('toast.done'))
           void refreshStatus()
         } finally {
           setBusyAction(false)
         }
-      }, [canManage, root, t])
+      }, [t])
 
       /** Run the open confirmation dialog. */
       const runDialog = useCallback(async () => {
-        if (dialog === null || dialogInFlight.current || !canManage(dialog.row?.id)) return
-        if (dialog.kind === 'orphans' && store.get().status?.caps?.trash === false) return
-        if (dialog.ids && !dialog.ids.every(id => canManage(id, dialog.kind === 'orphans'))) {
-          setDialog(null)
-          return
-        }
-        dialogInFlight.current = true
+        if (dialog === null) return
         setDialogBusy(true)
         try {
           if (dialog.kind === 'rename') {
             const title = String(dialog.value ?? '').trim()
             if (title !== '' && title !== dialog.row.title) await RUNTIME.op(dialog.row.id, 'rename', title)
           } else if (dialog.kind === 'trash' || dialog.kind === 'trashRunning') {
-            const result = await RUNTIME.trash(dialog.row.id, {
-              stop: dialog.kind === 'trashRunning',
-              keepFolder: dialog.keepFolder === true,
-            })
-            if (!canManage()) return
+            const result = await RUNTIME.trash(dialog.row.id, { stop: dialog.kind === 'trashRunning' })
             reportDelete(result)
-            if (!result?.trashError && !result?.activityPending) setSelected(current => without(current, dialog.row.id))
+            setSelected(current => without(current, dialog.row.id))
           } else if (dialog.kind === 'bulkTrash' || dialog.kind === 'bulkTrashRunning') {
             const stop = dialog.kind === 'bulkTrashRunning'
             const results = []
             const active = []
             for (const id of dialog.ids) {
-              if (!canManage()) return
-              if (!canManage(id)) { results.push({ id, failed: true }); continue }
               try {
-                results.push({ id, value: await RUNTIME.trash(id, { stop, keepFolder: dialog.keepFolder === true }) })
+                results.push({ id, value: await RUNTIME.trash(id, { stop }) })
               } catch (error) {
                 if (!stop && isSessionRunningError(error)) active.push(id)
                 else results.push({ id, failed: true })
               }
             }
-            if (!canManage()) return
-            const completed = new Set(results.filter(entry => !entry.failed && !entry.value?.trashError && !entry.value?.activityPending).map(entry => entry.id))
-            setSelected(current => new Set([...current].filter(id => !completed.has(id))))
-            const failed = results.filter(entry => entry.failed || entry.value?.trashError).length
-            const keptFolders = results.filter(entry => entry.value?.kept === true && !entry.value.activityPending && !entry.value.trashError)
-            const shared = keptFolders.filter(entry => entry.value.reason === 'shared').length
-            const unverified = keptFolders.filter(entry => entry.value.reason === 'unverified').length
-            const kept = keptFolders.length - shared - unverified
+            // Quiet summaries can still own jobs/subagents/schedules. Let the
+            // authoritative Host refusal upgrade this batch to the existing
+            // stop confirmation instead of silently cancelling that work.
+            if (active.length > 0) {
+              const failedIds = results.filter(entry => entry.failed === true).map(entry => entry.id)
+              setSelected(new Set([...active, ...failedIds]))
+              setDialog({ kind: 'bulkTrashRunning', ids: active, keepFolder: dialog.keepFolder === true })
+              const failed = failedIds.length
+              if (failed > 0) notify(t('bulk.partial', { failed, total: dialog.ids.length }))
+              return
+            }
+            const failedIds = results.filter(entry => entry.failed === true).map(entry => entry.id)
+            setSelected(new Set(failedIds))
+            const failed = failedIds.length
+            const kept = results.filter(entry => entry.value?.kept === true).length
             const pending = results.filter(entry => entry.value?.activityPending === true).length
             const left = results.filter(entry => entry.value
               && entry.value.trashed !== true
@@ -2391,66 +2304,56 @@ window.__ModuleLoader__.load({
             const done = results.filter(entry => entry.value?.trashed === true || entry.value?.alreadyGone === true).length
             const summary = [
               done > 0 ? t('bulk.countDone', { n: done }) : '',
-              shared > 0 ? t('bulk.countShared', { n: shared }) : '',
-              unverified > 0 ? t('bulk.countUnverified', { n: unverified }) : '',
-              kept + left > 0 ? t('bulk.countKept', { n: kept + left }) : '',
+              kept > 0 ? t('bulk.countKept', { n: kept }) : '',
               pending > 0 ? t('bulk.countPending', { n: pending }) : '',
+              left > 0 ? t('bulk.countKept', { n: left }) : '',
               failed > 0 ? t('bulk.countFailed', { n: failed }) : '',
             ].filter(Boolean).join(' · ')
-            if (summary) notify(summary)
-            if (active.length > 0) {
-              setDialog({ ...dialog, kind: 'bulkTrashRunning', ids: active })
-              return
-            }
+            notify(summary || t('toast.done'))
           } else if (dialog.kind === 'archiveRunning') {
             await RUNTIME.op(dialog.row.id, 'archive', undefined, { stop: true })
           } else if (dialog.kind === 'bulkArchiveRunning') {
+            setDialog(null)
+            setDialogBusy(false)
             await runBulk(dialog.ids, 'archive', { stop: true })
           } else if (dialog.kind === 'reclaim') {
-            const result = await RUNTIME.maintain('reclaimBlank', dialog.ids, { keepFolder: dialog.keepFolder })
-            reportMaintenance(result)
+            const result = await RUNTIME.maintain('reclaimBlank', dialog.ids)
+            setMaintenanceNote(t('maintain.result', { changed: result.changed.length, skipped: result.skipped.length }))
           } else if (dialog.kind === 'orphans') {
             const result = await RUNTIME.maintain('orphans', dialog.ids)
-            reportMaintenance(result)
+            setMaintenanceNote(t('maintain.result', { changed: result.changed.length, skipped: result.skipped.length }))
           }
-          if (canManage()) setDialog(null)
+          setDialog(null)
         } catch (error) {
-          if (!canManage()) return
           if (dialog.kind === 'trash' && isSessionRunningError(error)) {
             setDialog({ ...dialog, kind: 'trashRunning' })
             return
           }
           notify(messageOf(error))
         } finally {
-          dialogInFlight.current = false
           setDialogBusy(false)
           void refreshStatus()
-          reloadInventory(true)
+          void refreshInventory(true)
         }
-      }, [canManage, dialog, reloadInventory, reportDelete, reportMaintenance, runBulk, t])
+      }, [dialog, reportDelete, runBulk, t])
 
       /** Run one row action. */
       const runRowAction = useCallback(async (row, action) => {
         setMenuFor(null)
-        if (!canManage(row.id)) return
         if (action === 'open') {
-          const archive = ctx?.get?.('workspaces')?.list?.getSnapshot?.()?.archivedSessionIds ?? []
-          if (row.archived || archive.includes(row.id)) return
           const ui = RUNTIME.ctx?.get?.('uiWorkspace')
           if (!ui || typeof ui.openSession !== 'function') {
             notify(t('menu.hostUnavailable'))
             return
           }
-          try {
-            await ui.openSession(row.id)
-            if (canManage() && typeof close === 'function') close()
-          } catch (error) {
-            notify(messageOf(error))
-          }
+          // The settings panel covers the conversation it opens, so leave the
+          // panel first; the section and its state unmount with it.
+          if (typeof close === 'function') close()
+          ui.openSession(row.id)
           return
         }
         if (action === 'rename') {
-          setDialog({ root, kind: 'rename', row, value: row.label })
+          setDialog({ kind: 'rename', row, value: row.label })
           return
         }
         try {
@@ -2470,10 +2373,9 @@ window.__ModuleLoader__.load({
           }
           if (action === 'trash') {
             setDialog({
-              root,
               kind: row.running && !row.archived ? 'trashRunning' : 'trash',
               row,
-              keepFolder,
+              keepFolder: config?.trashOnDelete === false,
             })
             return
           }
@@ -2484,23 +2386,21 @@ window.__ModuleLoader__.load({
               return
             }
             if (row.running) {
-              setDialog({ root, kind: 'archiveRunning', row })
+              setDialog({ kind: 'archiveRunning', row })
               return
             }
           }
           await RUNTIME.op(row.id, action)
-          if (!canManage()) return
           if (action === 'archive') setSelected(current => without(current, row.id))
           void refreshStatus()
         } catch (error) {
-          if (!canManage()) return
           if (action === 'archive' && isSessionRunningError(error)) {
-            setDialog({ root, kind: 'archiveRunning', row })
+            setDialog({ kind: 'archiveRunning', row })
             return
           }
           notify(messageOf(error))
         }
-      }, [canManage, close, ctx, keepFolder, root, t])
+      }, [close, config?.trashOnDelete, t])
 
       const selectedIds = useMemo(
         () => [...selected].filter(id => rows.some(row => row.id === id)).slice(0, MAX_BULK),
@@ -2576,11 +2476,12 @@ window.__ModuleLoader__.load({
         const probe = draftProbe !== null && draftProbe !== undefined && draftProbe.error === undefined
           ? draftProbe
           : undefined
-        if (probe) return Boolean(probe.projectRoot)
-        const project = draftValue === (config?.workspaceRoot ?? '') ? status.projectRoot : null
+        const project = probe === undefined
+          ? (draftValue === (config?.workspaceRoot ?? '') ? status.projectRoot : null)
+          : probe.projectRoot
         if (typeof project === 'string' && project !== '') {
           const projectPath = trimPath(project)
-          return value === projectPath || value.startsWith(`${projectPath.replace(/\/$/, '')}/`)
+          return value === projectPath || value.startsWith(`${projectPath}/`)
         }
         return (workspacesState.items ?? []).some(item => value === trimPath(item.path))
       })()
@@ -2598,20 +2499,13 @@ window.__ModuleLoader__.load({
         h('input', {
           className: 'dsa-input dsa-grow',
           value: draftValue,
-          disabled: configDisabled,
           placeholder: status.defaultRoot,
           spellCheck: false,
           autoCapitalize: 'off',
           autoCorrect: 'off',
           'aria-label': t('path.title'),
           'data-invalid': pathError === null ? undefined : 'true',
-          onChange: (event) => {
-            if (!editable()) return
-            pathEditVersion.current += 1
-            setDraftRoot(event.target.value)
-            setPathError(null)
-            setPathMessage(null)
-          },
+          onChange: (event) => { setDraftRoot(event.target.value); setPathError(null); setPathMessage(null) },
           onKeyDown: (event) => {
             // Committing on Enter or Save only: a blur after clicking "Choose…"
             // must not write the half-typed path.
@@ -2622,14 +2516,12 @@ window.__ModuleLoader__.load({
           type: 'button',
           className: 'dsa-btn',
           'data-tone': 'primary',
-          disabled: !pathDirty || configDisabled,
+          disabled: !pathDirty || state.saving,
           onClick: () => { void commitPath() },
         }, state.saving ? t('path.saving') : t('path.save')),
       ),
       h('div', { key: 'tools', className: 'dsa-row' },
-        directory.available ? h('button', {
-          type: 'button', className: 'dsa-btn', disabled: configDisabled, onClick: () => { void choosePath() },
-        }, t('path.choose')) : null,
+        h('button', { type: 'button', className: 'dsa-btn', onClick: () => { void choosePath() } }, t('path.choose')),
         h('button', {
           type: 'button',
           className: 'dsa-btn',
@@ -2639,8 +2531,16 @@ window.__ModuleLoader__.load({
         h('button', {
           type: 'button',
           className: 'dsa-btn',
-          disabled: configDisabled || (config?.workspaceRoot ?? '') === '',
-          onClick: () => { void commitPath('') },
+          disabled: (config?.workspaceRoot ?? '') === '',
+          onClick: () => {
+            setDraftRoot('')
+            setPathError(null)
+            setPathMessage(t('path.saving'))
+            void saveConfig({ workspaceRoot: '' }).then((ok) => {
+              setPathMessage(ok ? t('path.saved') : null)
+              if (ok) notify(t('path.saved'))
+            })
+          },
         }, t('path.reset')),
       ),
       pathError === null ? null : h('div', { key: 'err', className: 'dsa-error' }, pathError),
@@ -2668,7 +2568,7 @@ window.__ModuleLoader__.load({
         title: t('toggle.pickerEntry'),
         description: t('toggle.pickerEntry.desc'),
         checked: config?.pickerEntry !== false,
-        disabled: busyAction || configDisabled,
+        disabled: busyAction || state.saving || status.caps?.configEditor === false,
         onChange: (next) => { void toggleFeature('pickerEntry', next) },
       }),
       // An older Host does not know the field yet: hide the row until both
@@ -2679,7 +2579,7 @@ window.__ModuleLoader__.load({
           title: t('toggle.rememberPick'),
           description: t('toggle.rememberPick.desc'),
           checked: config?.rememberPick !== false,
-          disabled: busyAction || configDisabled || config?.pickerEntry === false,
+          disabled: busyAction || state.saving || config?.pickerEntry === false || status.caps?.configEditor === false,
           onChange: (next) => { void toggleFeature('rememberPick', next) },
         })
         : null,
@@ -2688,7 +2588,7 @@ window.__ModuleLoader__.load({
         title: t('toggle.management'),
         description: t('toggle.management.desc'),
         checked: config?.management !== false,
-        disabled: busyAction || configDisabled || !managerAvailable,
+        disabled: busyAction || state.saving || !managerAvailable || status.caps?.configEditor === false,
         onChange: (next) => { void toggleFeature('management', next) },
       }),
       h(FeatureRow, {
@@ -2696,7 +2596,7 @@ window.__ModuleLoader__.load({
         title: t('toggle.trashOnDelete'),
         description: t('toggle.trashOnDelete.desc'),
         checked: config?.trashOnDelete !== false,
-        disabled: busyAction || configDisabled,
+        disabled: busyAction || state.saving || status.caps?.configEditor === false,
         onChange: (next) => { void toggleFeature('trashOnDelete', next) },
       }),
       h(FeatureRow, {
@@ -2704,7 +2604,7 @@ window.__ModuleLoader__.load({
         title: t('toggle.reuseBlank'),
         description: t('toggle.reuseBlank.desc'),
         checked: config?.reuseBlank !== false,
-        disabled: busyAction || configDisabled,
+        disabled: busyAction || state.saving || status.caps?.configEditor === false,
         onChange: (next) => { void toggleFeature('reuseBlank', next) },
       }),
       h(FeatureRow, {
@@ -2712,7 +2612,7 @@ window.__ModuleLoader__.load({
         title: t('toggle.abandonOnSwitch'),
         description: t('toggle.abandonOnSwitch.desc'),
         checked: config?.abandonOnSwitch !== false,
-        disabled: busyAction || configDisabled,
+        disabled: busyAction || state.saving || status.caps?.configEditor === false,
         onChange: (next) => { void toggleFeature('abandonOnSwitch', next) },
       }),
       h('div', { key: 'reclaim', className: 'dsa-feature' },
@@ -2728,11 +2628,11 @@ window.__ModuleLoader__.load({
             max: 8760,
             step: 1,
             value: hoursDraft ?? String(config?.autoReclaimHours ?? 24),
-            disabled: busyAction || configDisabled,
+            disabled: busyAction || state.saving,
             'aria-label': t('toggle.autoReclaim'),
-            onChange: (event) => { if (editable()) setHoursDraft(event.target.value) },
+            onChange: (event) => setHoursDraft(event.target.value),
             onBlur: () => { void commitHours() },
-            onKeyDown: (event) => { if (event.key === 'Enter' && editable()) { event.preventDefault(); event.currentTarget.blur() } },
+            onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur() } },
           }),
           h('span', { className: 'dsa-note' }, t('toggle.hours')),
         ),
@@ -2768,7 +2668,6 @@ window.__ModuleLoader__.load({
           type: 'checkbox',
           className: 'dsa-check',
           checked: selected.has(row.id),
-          disabled: managerDisabled || busyAction,
           'aria-label': row.label,
           onChange: () => toggleSelected(row.id),
         }),
@@ -2784,7 +2683,7 @@ window.__ModuleLoader__.load({
           h('div', { key: 'meta', className: 'dsa-item-meta' },
             h('span', { key: 'id', className: 'dsa-item-id' }, shortId(row.id)),
             h('span', { key: 'sep1', className: 'dsa-item-sep', 'aria-hidden': 'true' }, '·'),
-            h('span', { key: 'size' }, Number.isFinite(row.folder?.bytes) ? `${row.folder.complete === false ? '≥ ' : ''}${formatBytes(row.folder.bytes)}` : t('misc.none')),
+            h('span', { key: 'size' }, row.folder === undefined ? t('misc.none') : formatBytes(row.folder.bytes)),
             h('span', { key: 'sep2', className: 'dsa-item-sep', 'aria-hidden': 'true' }, '·'),
             h('span', { key: 'time', title: new Date(row.updatedAt).toLocaleString() }, relativeTime(row.updatedAt, t)),
           ),
@@ -2794,28 +2693,21 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'dsa-icon-btn',
             'aria-label': `${t('action.more')}: ${row.label}`,
-            disabled: managerDisabled || busyAction,
             onClick: (event) => {
               const element = event.currentTarget
-              setMenuFor(current => (current !== null && current.id === row.id ? null : { id: row.id, root, anchor: element }))
+              setMenuFor(current => (current !== null && current.row.id === row.id ? null : { row, anchor: element }))
             },
           }, h(IconMore, { size: 16 })),
         ),
         )),
       ])
 
-      let sizeSummary = t(sizes ? 'manage.sizeUnknown' : 'manage.sizeIdle')
-      if (sizes && state.measuringRoot === root) sizeSummary = t('manage.sizeBusy')
-      else if (sizes && state.inventoryError) sizeSummary = t('manage.sizeUnknown')
-      else if (measured.length) {
-        sizeSummary = partialSize ? t('manage.sizePartial', { size: formatBytes(totalBytes) }) : `≈ ${formatBytes(totalBytes)}`
-      }
       const managerCard = h(Card, {
         key: 'manager',
         title: t('manage.title'),
         description: t('manage.count', {
           total: rows.length,
-          size: ` · ${sizeSummary}`,
+          size: formatBytes(totalBytes),
           blank: blankCount === 0 ? '' : t('manage.countBlank', { n: blankCount }),
           missing: missingCount === 0 ? '' : t('manage.countMissing', { n: missingCount }),
         }),
@@ -2826,7 +2718,7 @@ window.__ModuleLoader__.load({
             className: 'dsa-btn',
             'data-size': 'sm',
             disabled: state.inventoryError !== null,
-            onClick: () => { void refreshStatus(); reloadInventory(true) },
+            onClick: () => { void refreshStatus(); void refreshInventory(true) },
           }, h(IconRefresh, { size: 14 }), t('manage.refresh')),
         ),
       },
@@ -2838,7 +2730,7 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'dsa-btn',
             'data-size': 'sm',
-            onClick: () => { reloadInventory(true) },
+            onClick: () => { void refreshInventory(true) },
           }, t('menu.retry')),
         ),
       h('div', { key: 'toolbar', className: 'dsa-toolbar' },
@@ -2865,7 +2757,7 @@ window.__ModuleLoader__.load({
         ),
       ),
       rows.length === 0
-        ? h('div', { key: 'empty', className: 'dsa-empty' }, inventory ? t('manage.empty') : t('page.loading'))
+        ? h('div', { key: 'empty', className: 'dsa-empty' }, t('manage.empty'))
         : h('div', { key: 'list', className: 'dsa-list', role: 'region', 'aria-label': t('manage.title') },
           h('div', { key: 'selectAll', className: 'dsa-list-tools' },
             h('label', { className: 'dsa-check-all' },
@@ -2873,7 +2765,6 @@ window.__ModuleLoader__.load({
                 type: 'checkbox',
                 className: 'dsa-check',
                 checked: allSelected,
-                disabled: managerDisabled || busyAction,
                 ref: (element) => { if (element !== null) element.indeterminate = partialSelected },
                 onChange: selectAllVisible,
                 'aria-label': t('bulk.selectAll'),
@@ -2899,9 +2790,9 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'dsa-btn',
             'data-size': 'sm',
-            disabled: busyAction || managerDisabled || bulkTargets.archive.length === 0,
+            disabled: busyAction || state.saving || bulkTargets.archive.length === 0,
             onClick: () => {
-              if (bulkTargets.running > 0) setDialog({ root, kind: 'bulkArchiveRunning', ids: bulkTargets.archive })
+              if (bulkTargets.running > 0) setDialog({ kind: 'bulkArchiveRunning', ids: bulkTargets.archive })
               else void runBulk(bulkTargets.archive, 'archive')
             },
           }, `${t('bulk.archive')} (${bulkTargets.archive.length})`),
@@ -2909,7 +2800,7 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'dsa-btn',
             'data-size': 'sm',
-            disabled: busyAction || managerDisabled || bulkTargets.unarchive.length === 0,
+            disabled: busyAction || state.saving || bulkTargets.unarchive.length === 0,
             onClick: () => { void runBulk(bulkTargets.unarchive, 'unarchive') },
           }, `${t('bulk.unarchive')} (${bulkTargets.unarchive.length})`),
           h('button', {
@@ -2917,15 +2808,14 @@ window.__ModuleLoader__.load({
             className: 'dsa-btn',
             'data-size': 'sm',
             'data-tone': 'danger',
-            disabled: busyAction || managerDisabled || bulkTargets.trash.length === 0,
+            disabled: busyAction || state.saving || !trashAvailable || bulkTargets.trash.length === 0,
             title: trashAvailable ? undefined : t('trash.unavailable'),
             onClick: () => setDialog({
-              root,
               kind: bulkTargets.running > 0 ? 'bulkTrashRunning' : 'bulkTrash',
               ids: bulkTargets.trash,
-              keepFolder,
+              keepFolder: config?.trashOnDelete === false,
             }),
-          }, `${t(keepFolder ? 'bulk.trashKeep' : 'bulk.trash')} (${bulkTargets.trash.length})`),
+          }, `${t(config?.trashOnDelete === false ? 'bulk.trashKeep' : 'bulk.trash')} (${bulkTargets.trash.length})`),
           h('button', {
             type: 'button',
             className: 'dsa-btn',
@@ -2940,29 +2830,27 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'dsa-btn',
             'data-size': 'sm',
-            disabled: reclaimIds.length === 0 || managerDisabled || busyAction,
-            onClick: () => setDialog({ root, kind: 'reclaim', ids: reclaimIds, hours: manualHours, keepFolder }),
+            disabled: reclaimIds.length === 0 || state.saving,
+            onClick: () => setDialog({ kind: 'reclaim', ids: reclaimIds }),
           }, t('maintain.reclaim'), h('span', { className: 'dsa-note' }, `(${reclaimIds.length})`)),
           h('button', {
             type: 'button',
             className: 'dsa-btn',
             'data-size': 'sm',
-            disabled: orphans.length === 0 || managerDisabled || busyAction || !trashAvailable,
-            title: trashAvailable ? undefined : t('trash.unavailable'),
-            onClick: () => { if (trashAvailable) setDialog({ root, kind: 'orphans', ids: orphans }) },
+            disabled: orphans.length === 0 || state.saving,
+            onClick: () => setDialog({ kind: 'orphans', ids: orphans }),
           }, t('maintain.orphans'), h('span', { className: 'dsa-note' }, `(${orphans.length})`)),
           h('button', {
             type: 'button',
             className: 'dsa-btn',
             'data-size': 'sm',
-            disabled: missingIds.length === 0 || managerDisabled || busyAction,
+            disabled: missingIds.length === 0 || state.saving,
             onClick: async () => {
-              if (!canManage() || !missingIds.every(id => canManage(id))) return
               setBusyAction(true)
               try {
                 const result = await RUNTIME.maintain('rebuildMissing', missingIds)
-                reportMaintenance(result)
-                reloadInventory(true)
+                setMaintenanceNote(t('maintain.result', { changed: result.changed.length, skipped: result.skipped.length }))
+                void refreshInventory()
               } catch (error) {
                 notify(messageOf(error))
               } finally {
@@ -2972,7 +2860,7 @@ window.__ModuleLoader__.load({
           }, t('maintain.rebuild'), h('span', { className: 'dsa-note' }, `(${missingIds.length})`)),
         ),
         h('div', { key: 'help', className: 'dsa-notes' },
-          h('div', { key: 'reclaim' }, reclaimIds.length === 0 ? t('maintain.reclaim.empty') : t('maintain.reclaim.desc', { hours: manualHours })),
+          h('div', { key: 'reclaim' }, reclaimIds.length === 0 ? t('maintain.reclaim.empty') : t('maintain.reclaim.desc')),
           h('div', { key: 'orphans' }, orphans.length === 0 ? t('maintain.orphans.empty') : t('maintain.orphans.desc')),
           h('div', { key: 'rebuild' }, missingIds.length === 0 ? t('maintain.rebuild.empty') : t('maintain.rebuild.desc')),
         ),
@@ -3022,7 +2910,7 @@ window.__ModuleLoader__.load({
                 : dialogKind === 'bulkArchiveRunning'
                   ? t('confirm.bulkArchiveRunning.body')
                   : dialogKind === 'reclaim'
-                  ? t(dialog.keepFolder ? 'confirm.reclaimKeep.body' : 'confirm.reclaim.body', { hours: dialog.hours })
+                  ? t('confirm.reclaim.body')
                   : dialogKind === 'orphans'
                     ? t('confirm.orphans.body')
                     : undefined
@@ -3071,8 +2959,8 @@ window.__ModuleLoader__.load({
           ? 'danger'
           : 'primary',
         busy: dialogBusy,
-        confirmDisabled: managerDisabled || (dialogKind === 'rename' && String(dialog.value ?? '').trim() === ''),
-        onCancel: () => { if (!dialogInFlight.current) setDialog(null) },
+        confirmDisabled: dialogKind === 'rename' && String(dialog.value ?? '').trim() === '',
+        onCancel: () => setDialog(null),
         onConfirm: () => { void runDialog() },
       },
       dialogKind === 'rename'
@@ -3082,7 +2970,6 @@ window.__ModuleLoader__.load({
           value: dialog.value ?? '',
           maxLength: 200,
           'aria-label': t('confirm.rename.title'),
-          disabled: dialogBusy || managerDisabled,
           onChange: event => setDialog(current => (current === null ? null : { ...current, value: event.target.value })),
           onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); void runDialog() } },
         })
@@ -3091,22 +2978,21 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'dsa-page' },
         h('style', { key: 'style' }, PAGE_CSS),
-        directory.element,
         pathCard,
         featuresCard,
         configErrorLine,
         config?.management === false || !managerAvailable ? null : managerCard,
         state.toast === null ? null : h('div', { key: 'toast', className: 'dsa-toast', role: 'status', 'aria-live': 'polite' }, state.toast.message),
         dialogElement,
-        !menuRow ? null : h(RowMenu, {
+        menuFor === null ? null : h(RowMenu, {
           key: 'rowmenu',
           anchor: menuFor.anchor,
-          row: menuRow,
+          row: menuFor.row,
           t,
           trashAvailable,
-          trashOnDelete: !keepFolder,
+          trashOnDelete: config?.trashOnDelete !== false,
           onClose: () => setMenuFor(null),
-          onSelect: (action) => { void runRowAction(menuRow, action) },
+          onSelect: (action) => { void runRowAction(menuFor.row, action) },
         }),
       )
     }
@@ -3170,60 +3056,22 @@ window.__ModuleLoader__.load({
      * @param ctx - the Client plugin context.
      */
     function apply(ctx) {
-      const generation = {}
-      const lifetime = new AbortController()
       RUNTIME.ctx = ctx
-      RUNTIME.generation = generation
-      RUNTIME.preparedWorkspaces = new Map()
-      store.set({ status: null, statusAt: 0, statusError: null, inventory: null, inventoryAt: 0, inventoryError: null, saving: false, configError: null, toast: null })
-      let activeIntent = null
-      function beginNavigation() {
-        activeIntent?.cancel()
-        const controller = new AbortController()
-        const layout = ctx.get?.('layout') ?? ctx.layout
-        const native = layout?.beginNavigation?.()
-        const sources = [lifetime.signal, native].filter(Boolean)
-        const cancel = () => controller.abort()
-        let unsubscribe = noopUnsubscribe
-        const finish = () => {
-          unsubscribe()
-          controller.signal.removeEventListener('abort', finish)
-          for (const source of sources) source.removeEventListener('abort', cancel)
-          if (activeIntent === intent) activeIntent = null
-        }
-        const intent = { signal: controller.signal, cancel, finish }
-        activeIntent = intent
-        controller.signal.addEventListener('abort', finish, { once: true })
-        if (sources.some(source => source.aborted)) cancel()
-        else {
-          for (const source of sources) source.addEventListener('abort', cancel, { once: true })
-          // Older layouts may lack the navigation signal. A new retained main view still wins.
-          if (!native && ctx.sessions.list?.subscribe) {
-            const main = () => Object.values(ctx.sessions.list.getSnapshot()?.byId ?? {})
-              .find(row => (row.retainedBy?.mainView ?? 0) > 0)?.id
-            const previous = main()
-            unsubscribe = ctx.sessions.list.subscribe(() => { if (main() !== previous) cancel() })
-          }
-        }
-        return intent
-      }
-      RUNTIME.beginNavigation = beginNavigation
-      RUNTIME.cancelNavigation = () => activeIntent?.cancel()
 
-      const handles = { picker: null, navigation: null, translations: null }
       try {
-        handles.translations = ctx.locale.register(LOCALE_NS, { en: EN, zh: ZH }) ?? null
+        ctx.locale.register(LOCALE_NS, { en: EN, zh: ZH })
       } catch {
-        // Local dictionaries still serve this instance if an earlier plugin owns the namespace.
+        // A registration clash only costs dictionary sharing; the built-in
+        // tables above keep rendering the same text.
       }
 
+      const handles = { picker: null, section: null }
       const watched = new Map()
 
       /**
        * Reconcile the feature-gated slot registrations with the Host config.
        */
       function syncSlots() {
-        if (lifetime.signal.aborted) return
         const config = store.get().status?.config
         const wantPicker = config === undefined || config.pickerEntry !== false
 
@@ -3238,110 +3086,147 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // Detaching a watcher cancels its switch-away timer and both subscriptions.
+      /**
+       * Unsubscribe one watched conversation.
+       * @param sessionId - watched id.
+       */
       function unwatch(sessionId) {
         const record = watched.get(sessionId)
-        if (!record) return
-        watched.delete(sessionId)
-        record.controller.abort()
-        clearTimeout(record.timer)
-        for (const unsubscribe of record.unsubs) unsubscribe()
-      }
-
-      function watchSession(sessionId) {
-        if (lifetime.signal.aborted || !sessionId || watched.has(sessionId)) return
-        const record = { armed: false, busy: false, timer: null, controller: new AbortController(), unsubs: [] }
-        watched.set(sessionId, record)
-        const live = () => !lifetime.signal.aborted && watched.get(sessionId) === record
-        const list = ctx.sessions.list
-        const info = ctx.sessions.retainInfo?.(sessionId)
-        const finish = async route => {
-          if (!live() || record.busy || store.get().statusError) return
-          record.busy = true
-          clearTimeout(record.timer)
-          record.timer = null
+        if (record === undefined) return
+        for (const dispose of record.unsubs) {
           try {
-            await request(route, { sessionId }, record.controller.signal)
-            if (!live()) return
-            unwatch(sessionId)
-            void refreshStatus(true)
+            dispose()
           } catch {
-            // Keep the observation for a list update or the next successful status read.
-            record.busy = false
+            // Disposal is best effort.
           }
         }
-        const check = () => {
-          if (!live() || record.busy || store.get().statusError) return
-          const row = list?.getSnapshot()?.byId?.[sessionId]
-          if (row?.blank === false) { void finish('/settle'); return }
-          if ((info?.getSnapshot()?.retainedBy?.mainView ?? row?.retainedBy?.mainView ?? 0) > 0) {
-            record.armed = true
-            clearTimeout(record.timer)
-            record.timer = null
+        watched.delete(sessionId)
+      }
+
+      /**
+       * Call the Host's idempotent settle route.
+       * @param sessionId - staged id.
+       * @param record - watcher record.
+       */
+      async function settleRemote(sessionId, record) {
+        try {
+          await request('/settle', { sessionId })
+        } catch {
+          // The Host settles on its own channel too; a failure here is retried
+          // by the next activation sweep.
+        } finally {
+          record.busy = false
+          unwatch(sessionId)
+          void refreshStatus()
+        }
+      }
+
+      /**
+       * Abandon a staged conversation the user left, once another conversation
+       * holds the main view — opening Settings must not destroy a draft.
+       * @param sessionId - staged id.
+       * @param record - watcher record.
+       */
+      async function maybeAbandon(sessionId, record) {
+        setTimeout(() => {
+          const config = store.get().status?.config
+          if (config !== undefined && config.abandonOnSwitch === false) {
+            record.busy = false
+            unwatch(sessionId)
             return
           }
-          if (!record.armed || record.timer !== null || row?.blank !== true) return
-          record.timer = setTimeout(() => {
-            record.timer = null
-            if (!live() || store.get().statusError) return
-            const rows = list.getSnapshot()?.byId ?? {}
-            if (rows[sessionId]?.blank === false) { void finish('/settle'); return }
-            if (rows[sessionId]?.blank !== true || (info?.getSnapshot()?.retainedBy?.mainView ?? rows[sessionId]?.retainedBy?.mainView ?? 0) > 0) return
-            const elsewhere = Object.entries(rows).some(([id, other]) => id !== sessionId && (other.retainedBy?.mainView ?? 0) > 0)
-            if (elsewhere) void finish(store.get().status?.config?.abandonOnSwitch === false ? '/settle' : '/abandon')
-          }, 450)
-        }
-        record.check = check
-        if (info?.subscribe) record.unsubs.push(info.subscribe(check))
-        if (list?.subscribe) record.unsubs.push(list.subscribe(check))
-        check()
+          const mainViewAgain = ctx.sessions.retainInfo(sessionId).getSnapshot()?.retainedBy?.mainView ?? 0
+          if (mainViewAgain > 0) {
+            record.busy = false
+            return
+          }
+          const list = ctx.sessions.list.getSnapshot()
+          const row = list?.byId?.[sessionId]
+          if (row === undefined || row.blank !== true) {
+            record.busy = false
+            return
+          }
+          const elsewhere = Object.values(list.byId).some(other => other.id !== sessionId && (other.retainedBy?.mainView ?? 0) > 0)
+          if (!elsewhere) {
+            record.busy = false
+            return
+          }
+          void (async () => {
+            try {
+              await request('/abandon', { sessionId })
+            } catch {
+              // Retried by the activation sweep.
+            } finally {
+              record.busy = false
+              unwatch(sessionId)
+              void refreshStatus()
+            }
+          })()
+        }, 450)
       }
 
-      let observedRoot
-      function reconcileStaged(status) {
-        if (lifetime.signal.aborted) return
-        if (observedRoot !== undefined && status.root !== observedRoot) {
-          activeIntent?.cancel()
-          for (const id of watched.keys()) unwatch(id)
-          RUNTIME.preparedWorkspaces.clear()
-        }
-        observedRoot = status.root
-        if (!Array.isArray(status.staged)) return
-        const current = status.staged.filter(entry => !entry.path || isScratchCwd(entry.path, status.root, String(entry.sessionId)))
-        const present = new Set(current.map(entry => String(entry.sessionId)))
-        for (const id of watched.keys()) if (!present.has(id)) unwatch(id)
-        for (const [workspace, id] of RUNTIME.preparedWorkspaces) if (!present.has(id)) RUNTIME.preparedWorkspaces.delete(workspace)
-        for (const entry of current) {
-          const id = String(entry.sessionId)
-          if (watched.has(id)) watched.get(id).check()
-          else watchSession(id)
-        }
-      }
-
-      async function startScratchConversation(locale, receipt = requestId(), ownerIntent) {
-        const intent = ownerIntent ?? beginNavigation()
+      /**
+       * Watch one staged conversation for settling and abandoning.
+       * @param sessionId - staged id.
+       */
+      function watchSession(sessionId) {
+        if (typeof sessionId !== 'string' || sessionId === '' || watched.has(sessionId)) return
+        const record = { armed: false, busy: false, unsubs: [] }
+        watched.set(sessionId, record)
         try {
-          if (lifetime.signal.aborted || intent.signal.aborted) return undefined
-          const ui = ctx.get('uiWorkspace')
-          if (!ui?.openSession || store.get().statusError) throw new Error(RUNTIME.t('menu.hostUnavailable'))
-          const value = await request('/prepare', { requestId: receipt, locale }, intent.signal)
-          if (intent.signal.aborted) return undefined
-          await waitForWorkspace(value.sessionId, intent.signal)
-          if (intent.signal.aborted) return undefined
-          if (value.workspaceId) RUNTIME.preparedWorkspaces.set(String(value.workspaceId), String(value.sessionId))
-          watchSession(String(value.sessionId))
-          ui.openSession(value.sessionId)
-          setLastPick('scratch')
-          // A response from before prepare must not retire the newly installed watcher.
-          void refreshStatus(true)
-          return value
-        } finally {
-          // Callers that provide an intent own it through their fallback/confirmation.
-          if (!ownerIntent) intent.finish()
+          const info = ctx.sessions.retainInfo(sessionId)
+          const checkRetain = () => {
+            const count = info.getSnapshot()?.retainedBy?.mainView ?? 0
+            if (count > 0) {
+              record.armed = true
+              return
+            }
+            if (record.armed && !record.busy) {
+              record.busy = true
+              void maybeAbandon(sessionId, record)
+            }
+          }
+          record.unsubs.push(info.subscribe(checkRetain))
+          checkRetain()
+        } catch {
+          // Without retainInfo the Host still settles on the first turn.
+        }
+        try {
+          const checkList = () => {
+            const row = ctx.sessions.list.getSnapshot()?.byId?.[sessionId]
+            if (row === undefined) return
+            if (row.blank === false && !record.busy) {
+              record.busy = true
+              void settleRemote(sessionId, record)
+            }
+          }
+          record.unsubs.push(ctx.sessions.list.subscribe(checkList))
+          checkList()
+        } catch {
+          // The list source is optional for the watcher.
         }
       }
 
-      RUNTIME.reconcileStaged = reconcileStaged
+      /**
+       * Ask the Host for a scratch conversation and open it. One implementation
+       * behind both entries: the workspace menu and the sidebar button.
+       * @param locale - UI locale, for the temporary Workspace title.
+       * @returns the Host value.
+       */
+      async function startScratchConversation(locale) {
+        const value = await request('/prepare', { requestId: requestId(), locale })
+        // The Host persisted the choice; keep this page's copy in step before
+        // the next New Session can read it.
+        setLastPick('scratch')
+        await waitForWorkspace(value.sessionId)
+        watchSession(String(value.sessionId))
+        const ui = ctx.get('uiWorkspace')
+        if (!ui) throw new Error('the plugin host channel is unavailable')
+        // Navigate before anything else can fail: a broken open stays visible.
+        ui.openSession(value.sessionId)
+        return value
+      }
+
       RUNTIME.syncSlots = syncSlots
       RUNTIME.watchSession = watchSession
       RUNTIME.startScratch = startScratchConversation
@@ -3355,30 +3240,20 @@ window.__ModuleLoader__.load({
           ...(title === undefined ? {} : { title }),
           ...(options?.stop === true ? { stop: true } : {}),
         })
-        if (RUNTIME.generation === generation && op === 'archive') await reconcileArchive(sessionId, options)
+        if (op === 'archive') await reconcileArchive(sessionId, options)
         return value
       }
       RUNTIME.trash = async (sessionId, options) => {
         const value = await request('/trash', {
           sessionId,
-          ...(typeof options?.keepFolder === 'boolean' ? { keepFolder: options.keepFolder } : {}),
           ...(options?.stop === true ? { stop: true } : {}),
         })
-        if (RUNTIME.generation === generation && value?.archived === true) await reconcileArchive(sessionId, options)
+        if (value?.archived === true) await reconcileArchive(sessionId, options)
         return value
       }
-      RUNTIME.maintain = (op, ids, options) => request('/maintenance', {
-        op, ids, ...(options?.keepFolder === true ? { keepFolder: true } : {}),
-      })
+      RUNTIME.maintain = async (op, ids) => request('/maintenance', { op, ids })
 
-      const dispose = () => {
-        lifetime.abort()
-        if (RUNTIME.generation === generation) {
-          RUNTIME.generation = null
-          RUNTIME.ctx = null
-          RUNTIME.preparedWorkspaces.clear()
-          clearTimeout(toastTimer)
-        }
+      RUNTIME.dispose = () => {
         for (const sessionId of [...watched.keys()]) unwatch(sessionId)
         for (const key of Object.keys(handles)) {
           if (handles[key] !== null) {
@@ -3388,8 +3263,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      RUNTIME.dispose = dispose
-      ctx.effect(() => dispose, 'session-autospace: client runtime')
+      ctx.effect(() => RUNTIME.dispose, 'session-autospace: client runtime')
 
       ctx.effect(() => ctx.locale.subscribe(() => {
         RUNTIME.t = makeT(ctx.locale.getSnapshot().active)
@@ -3414,7 +3288,7 @@ window.__ModuleLoader__.load({
         ctx.inject(['uiWorkspace'], (scope) => {
           const install = () => installNewSessionDefault(scope.uiWorkspace ?? ctx.get('uiWorkspace'))
           if (typeof scope.effect === 'function') scope.effect(install, 'session-autospace: New Session default')
-          else handles.navigation = install()
+          else install()
         })
       }
 
@@ -3423,6 +3297,7 @@ window.__ModuleLoader__.load({
         const onVisibility = () => {
           if (document.visibilityState === 'visible') {
             void refreshStatus()
+            void refreshInventory()
           }
         }
         window.addEventListener('focus', onFocus)
@@ -3434,6 +3309,7 @@ window.__ModuleLoader__.load({
       }, 'session-autospace: refresh on focus')
 
       void refreshStatus()
+      void refreshInventory()
     }
 
     return {
