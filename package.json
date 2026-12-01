@@ -1,7 +1,7 @@
 {
   "name": "dsh-session-autospace",
-  "version": "0.4.1",
-  "description": "Start a conversation without picking a workspace: every new conversation gets its own folder under a configurable root, used as its cwd and sandbox boundary. The last choice is remembered.",
+  "version": "1.0.0",
+  "description": "Start a DSH conversation without choosing a project. Each scratch conversation gets its own working folder.",
   "icon": "./icon.svg",
   "type": "module",
   "license": "MIT",
@@ -14,7 +14,8 @@
     "scratch"
   ],
   "scripts": {
-    "test": "node test/host-check.mjs && node test/render-check.mjs",
+    "test": "node test/host-check.mjs && node test/render-check.mjs && node test/package-check.mjs",
+    "test:package": "node test/package-check.mjs",
     "test:host": "node test/host-check.mjs",
     "test:render": "node test/render-check.mjs"
   },
