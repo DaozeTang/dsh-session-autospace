@@ -58,14 +58,14 @@
   <rect x="570" y="150" width="460" height="440" rx="22" fill="#FFFFFF" filter="url(#panel)"/>
   <text x="600" y="194" fill="#4D6BFE" font-size="18" font-weight="700" letter-spacing="1.6">02 · STAGE</text>
   <text x="600" y="236" fill="#171A21" font-size="30" font-weight="650">Folder + temp group</text>
-  <text x="600" y="268" fill="#7B8291" font-size="18">The native composer is ready.</text>
+  <text x="600" y="268" fill="#7B8291" font-size="18">Input is live. Nothing is shared.</text>
 
   <rect x="600" y="292" width="400" height="112" rx="14" fill="#F7F8FB" stroke="#E8EAF0"/>
   <text x="620" y="324" fill="#6A7181" font-size="17" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">~/DSH</text>
   <g color="#4D6BFE"><use href="#i-folder" x="620" y="344" width="24" height="24"/></g>
   <text x="654" y="363" fill="#1E2637" font-size="19" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">session-8f6c…</text>
   <rect x="858" y="342" width="122" height="28" rx="14" fill="#4D6BFE"/>
-  <text x="919" y="361" fill="#FFFFFF" font-size="14" text-anchor="middle" font-weight="600">initial cwd</text>
+  <text x="919" y="361" fill="#FFFFFF" font-size="14" text-anchor="middle" font-weight="600">cwd + sandbox</text>
 
   <rect x="600" y="422" width="400" height="128" rx="14" fill="#FFFFFF" stroke="#E5E7EE"/>
   <text x="620" y="452" fill="#8A92A6" font-size="16">No workspace · temporary</text>
@@ -92,7 +92,7 @@
   <rect x="1112" y="476" width="98" height="28" rx="14" fill="#E8F7F0"/>
   <text x="1161" y="495" fill="#1F9D6B" font-size="14" text-anchor="middle" font-weight="600">settled</text>
 
-  <text x="1100" y="574" fill="#7B8291" font-size="18">The session keeps its files.</text>
+  <text x="1100" y="574" fill="#7B8291" font-size="18">Folder, cwd and sandbox never moved.</text>
 
   <path d="M536 370h26" stroke="#4D6BFE" stroke-width="2.4" stroke-linecap="round"/>
   <path d="m554 362 10 8-10 8" stroke="#4D6BFE" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
@@ -105,11 +105,11 @@
 
   <rect x="570" y="640" width="960" height="180" rx="20" fill="#FFF9EE" stroke="#F0D9B5"/>
   <text x="600" y="682" fill="#A96312" font-size="17" font-weight="700" letter-spacing="1.4">IF YOU SWITCH AWAY BEFORE SENDING</text>
-  <text x="600" y="720" fill="#3A2B18" font-size="22">Discard on switch archives an idle blank. Only an eligible empty folder can go to Trash.</text>
+  <text x="600" y="720" fill="#3A2B18" font-size="22">The blank conversation is archived and its empty folder goes to the system Trash.</text>
   <g color="#A96312"><use href="#i-archive" x="600" y="748" width="22" height="22"/></g>
   <text x="632" y="766" fill="#7A5A2E" font-size="18">archive session</text>
   <g color="#A96312"><use href="#i-trash" x="796" y="748" width="22" height="22"/></g>
-  <text x="828" y="766" fill="#7A5A2E" font-size="18">eligible folder</text>
+  <text x="828" y="766" fill="#7A5A2E" font-size="18">folder to Trash</text>
   <text x="1502" y="766" fill="#9A7A4A" font-size="16" text-anchor="end">abandonOnSwitch · on</text>
 
   <text x="70" y="866" fill="#9AA1B0" font-size="16">Illustration · synthetic paths and session ids</text>

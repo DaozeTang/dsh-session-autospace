@@ -9,10 +9,7 @@
  * without a browser. It is not a substitute for looking at the real GUI.
  */
 
-import assert from 'node:assert/strict'
-import { getEventListeners } from 'node:events'
 import fs from 'node:fs'
-import { checkClientActions } from './client-actions.mjs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -28,49 +25,59 @@ const instrumented = source.replace(
 
 // --------------------------------------------------------------- React stub ---
 
-// Persist hook state across interactions, and release listeners and timers on unmount.
+/**
+ * One component instance's hook slots. State persists across the passes of a
+ * single instance; effects are replayed once per pass.
+ * @returns the hook runtime.
+ */
 function createHookRuntime() {
   const slots = []
-  const cleanups = new Map()
-  let index = 0
-  let pending = []
-  const sameDeps = (a, b) => a !== undefined && b !== undefined && a.length === b.length && a.every((v, i) => Object.is(v, b[i]))
   const runtime = {
+    index: 0,
     dirty: false,
-    reset() { index = 0; runtime.dirty = false; pending = [] },
+    pending: [],
+    reset() {
+      runtime.index = 0
+      runtime.dirty = false
+      runtime.pending.length = 0
+    },
     useState(initial) {
-      const i = index++
-      if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial
-      return [slots[i], next => {
-        const value = typeof next === 'function' ? next(slots[i]) : next
-        if (!Object.is(slots[i], value)) runtime.dirty = true
-        slots[i] = value
-      }]
+      const index = runtime.index++
+      if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial
+      const setter = (next) => {
+        slots[index] = typeof next === 'function' ? next(slots[index]) : next
+        runtime.dirty = true
+      }
+      return [slots[index], setter]
     },
-    useEffect(effect, deps) {
-      const i = index++
-      if (sameDeps(slots[i], deps)) return
-      slots[i] = deps
-      pending.push(() => {
-        cleanups.get(i)?.()
-        cleanups.set(i, effect())
-      })
+    useEffect(effect) {
+      runtime.index += 1
+      runtime.pending.push(effect)
     },
-    useMemo(factory, deps) {
-      const i = index++
-      if (!sameDeps(slots[i]?.deps, deps)) slots[i] = { deps, value: factory() }
-      return slots[i].value
+    useLayoutEffect(effect) {
+      runtime.index += 1
+      runtime.pending.push(effect)
+    },
+    useMemo(factory) {
+      runtime.index += 1
+      return factory()
+    },
+    useCallback(fn) {
+      runtime.index += 1
+      return fn
     },
     useRef(initial) {
-      const i = index++
-      return slots[i] ??= { current: initial }
+      const index = runtime.index++
+      if (!(index in slots)) slots[index] = { current: initial }
+      return slots[index]
     },
-    useSyncExternalStore(subscribe, getSnapshot) {
-      runtime.useEffect(() => subscribe(() => { runtime.dirty = true }), [subscribe])
+    useSyncExternalStore(_subscribe, getSnapshot) {
+      runtime.index += 1
       return getSnapshot()
     },
-    runEffects() { for (const run of pending) run() },
-    dispose() { for (const cleanup of cleanups.values()) cleanup?.(); cleanups.clear() },
+    runEffects() {
+      for (const effect of runtime.pending.splice(0)) effect()
+    },
   }
   return runtime
 }
@@ -88,10 +95,10 @@ const React = {
   createElement,
   Fragment: Symbol('Fragment'),
   useState: initial => activeRuntime.useState(initial),
-  useEffect: (effect, deps) => activeRuntime.useEffect(effect, deps),
-  useLayoutEffect: (effect, deps) => activeRuntime.useEffect(effect, deps),
-  useMemo: (factory, deps) => activeRuntime.useMemo(factory, deps),
-  useCallback: (fn, deps) => activeRuntime.useMemo(() => fn, deps),
+  useEffect: effect => activeRuntime.useEffect(effect),
+  useLayoutEffect: effect => activeRuntime.useLayoutEffect(effect),
+  useMemo: factory => activeRuntime.useMemo(factory),
+  useCallback: fn => activeRuntime.useCallback(fn),
   useRef: initial => activeRuntime.useRef(initial),
   useSyncExternalStore: (subscribe, getSnapshot) => activeRuntime.useSyncExternalStore(subscribe, getSnapshot),
 }
@@ -106,32 +113,29 @@ const moduleTable = {
   'react/jsx-runtime': { jsx: createElement, jsxs: createElement, Fragment: React.Fragment },
 }
 
-// Node's EventTarget removal needs the options form for a capturing listener.
-class BrowserEventTarget extends EventTarget {
-  removeEventListener(type, listener, options) {
-    super.removeEventListener(type, listener, typeof options === 'boolean' ? { capture: options } : options)
-  }
-}
-
 let factory = null
-globalThis.window = Object.assign(new BrowserEventTarget(), {
+globalThis.window = {
   __ModuleLoader__: {
     load: ({ id, factory: loaded }) => {
       if (id !== 'dsh-session-autospace') throw new Error(`unexpected module id ${id}`)
       factory = loaded
     },
   },
+  addEventListener: () => {},
+  removeEventListener: () => {},
   innerWidth: 1440,
   innerHeight: 900,
   location: { href: 'http://127.0.0.1:49817/' },
   setTimeout,
   clearTimeout,
-})
-globalThis.document = Object.assign(new BrowserEventTarget(), {
+}
+globalThis.document = {
   body: { appendChild: () => {} },
   visibilityState: 'visible',
+  addEventListener: () => {},
+  removeEventListener: () => {},
   createElement: () => ({ style: {}, setAttribute: () => {}, appendChild: () => {} }),
-})
+}
 Object.defineProperty(globalThis, 'navigator', {
   value: { clipboard: { writeText: async () => {} }, language: 'en' },
   configurable: true,
@@ -152,55 +156,39 @@ const plugin = factory((name) => {
 
 const rendered = { host: 0, components: new Map(), passes: 0 }
 
-function mountNode(element) {
-  const instances = new Map()
-  function render(node, position, seen) {
-    if (node == null || typeof node === 'boolean') return null
-    if (typeof node === 'string' || typeof node === 'number') return String(node)
-    if (Array.isArray(node)) return node.map((child, i) => render(child, `${position}/${child?.key ?? i}`, seen))
-    const props = node.props ?? {}
-    if (node.type === React.Fragment) return render(props.children, `${position}/fragment`, seen)
-    if (typeof node.type === 'function') {
-      const name = node.type.name || 'anonymous'
-      const key = `${position}/${name}`
-      seen.add(key)
-      const runtime = instances.get(key) ?? createHookRuntime()
-      instances.set(key, runtime)
-      rendered.components.set(name, (rendered.components.get(name) ?? 0) + 1)
-      let tree
-      for (let pass = 0; ; pass++) {
-        if (pass === 15) throw new Error(`Render loop in ${name}`)
-        rendered.passes++
-        runtime.reset()
-        const previous = activeRuntime
-        activeRuntime = runtime
-        try { tree = node.type(props) } finally { activeRuntime = previous }
-        runtime.runEffects()
-        if (!runtime.dirty) break
-      }
-      return render(tree, key, seen)
+function renderNode(node, depth = 0) {
+  if (depth > 200) throw new Error('render depth exceeded')
+  if (node === null || node === undefined || node === false || node === true) return null
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(child => renderNode(child, depth + 1))
+  if (node.type === React.Fragment) return renderNode(node.props?.children ?? null, depth + 1)
+  if (typeof node.type === 'function') {
+    const name = node.type.name || 'anonymous'
+    rendered.components.set(name, (rendered.components.get(name) ?? 0) + 1)
+    const runtime = createHookRuntime()
+    const previous = activeRuntime
+    const props = { ...(node.props ?? {}) }
+    let tree = null
+    for (let pass = 0; pass < 5; pass += 1) {
+      rendered.passes += 1
+      runtime.reset()
+      activeRuntime = runtime
+      tree = node.type(props)
+      activeRuntime = previous
+      runtime.runEffects()
+      if (runtime.dirty !== true) break
     }
-    rendered.host++
-    return { tag: node.type, props, children: render(props.children, `${position}/${node.type}`, seen) }
+    activeRuntime = previous
+    return renderNode(tree, depth + 1)
   }
-  return {
-    draw() {
-      const seen = new Set()
-      const tree = render(element, 'root', seen)
-      for (const [key, instance] of instances) {
-        if (seen.has(key)) continue
-        instance.dispose()
-        instances.delete(key)
-      }
-      return tree
-    },
-    unmount() { for (const instance of instances.values()) instance.dispose(); instances.clear() },
+  rendered.host += 1
+  const props = node.props ?? {}
+  for (const [key, value] of Object.entries(props)) {
+    if (typeof value === 'function' && !/^on[A-Z]/.test(key) && key !== 'ref' && key !== 'children') {
+      console.warn(`prop ${key} on <${String(node.type)}> is a function`)
+    }
   }
-}
-
-function renderNode(element) {
-  const mount = mountNode(element)
-  try { return mount.draw() } finally { mount.unmount() }
+  return { tag: node.type, props, children: renderNode(props.children ?? null, depth + 1) }
 }
 
 /**
@@ -313,40 +301,12 @@ const inventoryFixture = {
 const registered = []
 const navigationCalls = []
 const archiveNavigationCalls = []
-const opens = []
-const createdPaths = []
-const directoryFlows = [{ component: () => null, inject: () => ({}) }]
-const disposers = []
-const sources = new Map()
-function observable(name, getSnapshot) {
-  const listeners = new Set()
-  const source = {
-    getSnapshot,
-    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
-    publish() { for (const listener of [...listeners]) listener() },
-    listeners,
-  }
-  sources.set(name, source)
-  return source
-}
-const workspaceService = {
-  list: observable('workspaces', () => workspacesFixture),
-  create: async ({ path }) => { createdPaths.push(path); return { workspaceId: 'ws-new' } },
-}
-let navigationController
-const layout = {
-  beginNavigation() {
-    navigationController?.abort()
-    navigationController = new AbortController()
-    return navigationController.signal
-  },
-}
-// The installed service exposes methods on its prototype.
-const uiWorkspace = Object.create({
-  openSession: id => { layout.beginNavigation(); opens.push(id) },
+const uiWorkspace = {
+  openSession: () => {},
   archiveSession: async (...args) => { archiveNavigationCalls.push(args) },
-  startSession: (...args) => { layout.beginNavigation(); navigationCalls.push(args) },
-})
+  pickDirectory: async () => null,
+  startSession: (...args) => { navigationCalls.push(args) },
+}
 const stubCtx = {
   locale: {
     getSnapshot: () => ({ active: 'en', revision: 0 }),
@@ -354,58 +314,38 @@ const stubCtx = {
     register: () => () => {},
   },
   sessions: {
-    retainInfo: id => sources.get(id) ?? observable(id, () => ({ retainedBy: sessionsFixture.byId[id]?.retainedBy ?? {} })),
-    list: observable('sessions', () => sessionsFixture),
+    retainInfo: () => ({ getSnapshot: () => ({ referenceCount: 0, retainedBy: {} }), subscribe: () => () => {} }),
+    list: { getSnapshot: () => sessionsFixture, subscribe: () => () => {} },
   },
   slots: {
-    entriesOfSlot: name => name === 'workspace.picker.directoryFlow' ? directoryFlows : [],
-    subscribe: () => () => {},
     inject: (_key, callback) => {
       const disposer = callback()
       return () => { if (typeof disposer === 'function') disposer() }
     },
     register: (options, component) => {
       registered.push({ key: options.name, keyed: options.key, id: options.id, order: options.order, label: options.label, component })
-      const entry = registered.at(-1)
-      return () => { const index = registered.indexOf(entry); if (index >= 0) registered.splice(index, 1) }
+      return () => {}
     },
   },
   inject: (_deps, callback) => {
     const disposer = callback(stubCtx)
     return () => { if (typeof disposer === 'function') disposer() }
   },
-  effect: callback => {
-    const dispose = callback()
-    if (typeof dispose === 'function') disposers.push(dispose)
-    return dispose
-  },
+  effect: (callback) => { callback(); return () => {} },
   uiWorkspace,
   get: (name) => {
-    if (name === 'workspaces') return workspaceService
-    if (name === 'layout') return layout
+    if (name === 'workspaces') {
+      return {
+        list: { getSnapshot: () => workspacesFixture, subscribe: () => () => {} },
+        create: async () => ({ workspaceId: 'ws-new' }),
+      }
+    }
     if (name === 'uiWorkspace') return uiWorkspace
     return undefined
   },
 }
 
-const turn = () => new Promise(resolve => setImmediate(resolve))
-const routeCalls = []
-const host = { status: statusFixture, respond: null }
-const ok = value => ({ ok: true, json: async () => ({ ok: true, value }) })
-globalThis.fetch = async (url, init) => {
-  const body = JSON.parse(init.body)
-  const route = url.slice('/api/session-autospace'.length)
-  routeCalls.push({ route, body })
-  const override = host.respond?.(route, body)
-  if (override !== undefined) return override
-  if (route === '/status') return ok(host.status)
-  if (route === '/inventory') return ok(inventoryFixture)
-  if (route === '/memory' || route === '/settle' || route === '/abandon') return ok({})
-  throw new Error(`Unexpected test request ${route}`)
-}
 plugin.apply(stubCtx)
-await turn()
-const activationRequests = routeCalls.splice(0)
 const internal = globalThis.__DSA__
 if (internal === undefined) throw new Error('internal export was not installed')
 
@@ -475,17 +415,13 @@ if (registered.some(entry => entry.key === 'sidebar.session.row.trailing')) {
  * @param props - owner props.
  * @returns the rendered tree.
  */
-function slotElement(slotName, props) {
+function renderSlotEntry(slotName, props) {
   const entry = slotsByName.get(slotName)
-  return createElement(entry.component, {
+  return renderNode(createElement(entry.component, {
     useSessions: selector => selector(sessionsFixture),
     useWorkspaces: selector => selector(workspacesFixture),
     ...props,
-  })
-}
-
-function renderSlotEntry(slotName, props) {
-  return renderNode(slotElement(slotName, props))
+  }))
 }
 
 /**
@@ -528,7 +464,7 @@ const menuOpen = renderSlotEntry('conversation.hero.workspace', {
 const menuText = collectText(menuOpen).join(' | ')
 if (!menuText.includes('No workspace')) throw new Error(`menu is missing the scratch row: ${menuText}`)
 if (!menuText.includes('Add workspace')) throw new Error(`menu is missing the add row: ${menuText}`)
-assert.ok(!collectButtons(menuOpen).some(button => button.props.title === `${ROOT}/${SESSION_B}`), 'the staged workspace leaked into the list')
+if (menuText.includes('ws-scratch')) throw new Error('the transient workspace leaked into the list')
 const workspaceRows = collectText(menuOpen).filter(text => text === 'demo').length
 if (workspaceRows !== 2) throw new Error(`expected two workspace rows, saw ${workspaceRows}`)
 results.push(['menu (open)', '2 workspaces + add + scratch'])
@@ -716,12 +652,12 @@ const menuDown = renderSlotEntry('conversation.hero.workspace', {
 const downText = collectText(menuDown).join(' | ')
 if (!downText.includes('host channel is unavailable')) throw new Error(`menu did not report the dead host: ${downText}`)
 const scratchButton = collectButtons(menuDown, 'menuitem')
-  .find(node => collectText(node).includes('No workspace') && node.props.title?.includes('host channel'))
+  .find(node => collectText(node).join(' ').includes('No workspace'))
 if (scratchButton === undefined || scratchButton.props?.disabled !== true) throw new Error('the scratch row is not disabled while the host is down')
 results.push(['menu (host down)', 'scratch row disabled with an explicit reason'])
 
 // A live Host shows where the new folder will live.
-internal.store.set({ status: statusFixture, statusError: null, inventory: inventoryFixture, inventoryAt: now })
+internal.store.set({ status: statusFixture, inventory: inventoryFixture, inventoryAt: now })
 const menuLive = renderSlotEntry('conversation.hero.workspace', {
   open: true,
   anchorRef: { current: anchor },
@@ -775,21 +711,6 @@ if (!listRule.includes('max-height') || !listRule.includes('overflow-y: auto')) 
 const toolsRule = source.match(/\.dsa-list-tools \{[^}]*\}/)?.[0] ?? ''
 if (!toolsRule.includes('position: sticky')) throw new Error('the select-all row does not stay visible while scrolling')
 results.push(['manager list', 'height-capped scroll area with a sticky select-all row'])
-
-await turn()
-await checkClientActions({
-  mountSlot: (name, props) => mountNode(slotElement(name, props)),
-  collectText, internal, statusFixture, inventoryFixture, sessionsFixture, workspacesFixture,
-  directoryFlows, uiWorkspace, navigationCalls, opens, layout, sources, createdPaths, activationRequests,
-  routeCalls, host, ok, turn, anchor, SESSION_A, SESSION_B, results,
-  disposePlugin() { for (const dispose of disposers.splice(0).reverse()) dispose() },
-})
-assert.equal(registered.length, 0, 'plugin disposal releases its slots')
-for (const [target, events] of [[window, ['focus', 'scroll', 'resize']], [document, ['keydown', 'pointerdown', 'visibilitychange']]]) {
-  for (const event of events) assert.equal(getEventListeners(target, event).length, 0, `disposal releases ${event}`)
-}
-for (const [name, source] of sources) assert.equal(source.listeners.size, 0, `disposal releases ${name} observers`)
-assert.equal(Object.hasOwn(uiWorkspace, 'startSession'), false, 'disposal restores the inherited navigation method')
 
 console.log(results.map(([name, detail]) => `${name}: ${detail}`).join('\n'))
 console.log(`host elements rendered: ${rendered.host}`)

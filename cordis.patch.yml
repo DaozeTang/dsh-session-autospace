@@ -1,4 +1,7 @@
-# A blank workspaceRoot uses ~/DSH. Settings → Autospace overrides these defaults for the current profile.
+# dsh-session-autospace — one Host plugin plus one browser half.
+# The row config below is the plugin's own default: workspaceRoot empty means
+# "~/DSH". Editing it from Settings → Session autospace writes the same
+# fields into the profile's patch layer, which outranks this default.
 - insert:
     - id: session-autospace
       name: dsh-session-autospace
